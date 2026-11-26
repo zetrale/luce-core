@@ -40,18 +40,8 @@ impl SentinelState {
     }
 }
 
-fn is_noisy_event(provider: &str, event_id: u32) -> bool {
-    let p = provider.to_lowercase();
-    if p.contains("distributedcom") && (event_id == 10016 || event_id == 10010) {
-        return true;
-    }
-    if p.contains("tpm") && event_id == 15 {
-        return true;
-    }
-    false
-}
-
-fn lookup_rule(provider: &str, event_id: u32) -> Option<ErrorRule> {
+/// Белый список только по-настоящему опасных сбоев (железо, питание, BSOD, диск, видеодрайвер)
+fn lookup_critical_rule(provider: &str, event_id: u32) -> Option<ErrorRule> {
     let p = provider.to_lowercase();
 
     match event_id {
@@ -97,33 +87,11 @@ fn lookup_rule(provider: &str, event_id: u32) -> Option<ErrorRule> {
                 ],
             })
         }
-        7031 | 7034 if p.contains("service control manager") => Some(ErrorRule {
-            summary: "Аварийная остановка системной службы Windows",
-            solutions: &[
-                "Посмотри название службы в деталях ниже",
-                "Если ошибка единичная — ничего делать не нужно, Windows перезапустит её сама",
-                "Если повторяется — переустанови программу, которой принадлежит служба",
-            ],
-        }),
-        1000 if p.contains("application error") => Some(ErrorRule {
-            summary: "Аварийное закрытие (вылет) приложения",
-            solutions: &[
-                "Посмотри имя программы в деталях ниже",
-                "Если вылетает постоянно — обнови или переустанови это приложение",
-            ],
-        }),
-        1002 if p.contains("application hang") => Some(ErrorRule {
-            summary: "Зависание приложения (перестало отвечать Windows)",
-            solutions: &[
-                "Проверь, не загружен ли диск или процессор на 100%",
-                "Если повторяется с одной программой — обнови её или драйверы",
-            ],
-        }),
         999 if p.contains("lucetest") || p.contains("eventcreate") => Some(ErrorRule {
             summary: "Тестовая ошибка для проверки Luce Core",
             solutions: &[
                 "Ничего чинить не нужно — это учебная тревога",
-                "Модуль поиска ошибок Windows работает исправно",
+                "Модуль поиска критических ошибок Windows работает исправно",
             ],
         }),
         _ => None,
@@ -264,7 +232,7 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_alert(device_name: &str, ev: &WinEvent) -> String {
+fn format_alert(device_name: &str, ev: &WinEvent, rule: Option<ErrorRule>) -> String {
     let badge = if ev.level == 1 {
         "🔴 <b>CRITICAL</b>"
     } else {
@@ -274,7 +242,7 @@ fn format_alert(device_name: &str, ev: &WinEvent) -> String {
     let dev = escape_html(device_name);
     let prov = escape_html(&ev.provider);
 
-    if let Some(rule) = lookup_rule(&ev.provider, ev.event_id) {
+    if let Some(rule) = rule {
         let mut msg = format!(
             "{}  ·  <b>{}</b>  ·  <code>{}</code>\n\n<b>Ошибка #{}</b>  (<code>{}</code>)\n{}\n\n<b>Что делать:</b>\n",
             badge, dev, time_str, ev.event_id, prov, escape_html(rule.summary)
@@ -294,7 +262,7 @@ fn format_alert(device_name: &str, ev: &WinEvent) -> String {
             escape_html(&truncate_text(&ev.message, 320))
         };
         format!(
-            "{}  ·  <b>{}</b>  ·  <code>{}</code>\n\n<b>Ошибка #{}</b>  (<code>{}</code>)\nНеизвестная ошибка (нет в базе расшифровок).\n\n<blockquote>{}</blockquote>",
+            "{}  ·  <b>{}</b>  ·  <code>{}</code>\n\n<b>Критическая ошибка #{}</b>  (<code>{}</code>)\n\n<blockquote>{}</blockquote>",
             badge, dev, time_str, ev.event_id, prov, details
         )
     }
@@ -319,7 +287,10 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
             }
             state.seen_records.insert(record_key);
 
-            if is_noisy_event(&ev.provider, ev.event_id) {
+            // Строгий белый список: пропускаем все мелкие системные ошибки,
+            // шлём только Level=1 (CRITICAL) или события из нашего критического словаря
+            let rule = lookup_critical_rule(&ev.provider, ev.event_id);
+            if ev.level != 1 && rule.is_none() {
                 continue;
             }
 
@@ -340,12 +311,12 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
             append_log(
                 log_path,
                 &format!(
-                    "Мониторинг: найдена ошибка #{} ({} / {})",
+                    "Мониторинг: критическая ошибка #{} ({} / {})",
                     ev.event_id, ev.provider, ev.log_name
                 ),
             );
 
-            let alert_text = format_alert(&cfg.device_name, &ev);
+            let alert_text = format_alert(&cfg.device_name, &ev, rule);
             if send_notify(cfg, log_path, &alert_text) {
                 state.cooldowns.insert(cooldown_key, Instant::now());
                 sent_now += 1;

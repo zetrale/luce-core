@@ -2,18 +2,76 @@ use crate::aomei::{check_aomei_backups, AomeiState};
 use crate::config::{
     append_log, get_app_dir, load_or_create_config, load_status, save_status,
 };
-use crate::icon::generate_luce_icon_rgba;
-use crate::network::send_heartbeat;
+use crate::drivers::check_driver_updates;
+use crate::icon::{ensure_icon_png, generate_luce_icon_rgba};
+use crate::network::{send_heartbeat, send_shutdown};
 use crate::sentinel::{check_windows_events, SentinelState};
+use crate::smart::check_smart_disks;
+use crate::uptime::check_uptime_alert;
 use chrono::Local;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassW,
+    TranslateMessage, MSG, PM_REMOVE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
+
+static SHUTDOWN_NOTIFIED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn shutdown_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
+        if !SHUTDOWN_NOTIFIED.swap(true, Ordering::SeqCst) {
+            let app_dir = get_app_dir();
+            let config_path = app_dir.join("config.json");
+            let log_path = app_dir.join("luce-core.log");
+            let (cfg, _) = load_or_create_config(&config_path);
+            send_shutdown(&cfg, &log_path);
+        }
+        return 1;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn create_shutdown_listener_window() {
+    let mut class_name: Vec<u16> = "LuceCoreShutdownWnd".encode_utf16().collect();
+    class_name.push(0);
+
+    unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(shutdown_wndproc);
+        wc.hInstance = hinstance;
+        wc.lpszClassName = class_name.as_ptr();
+
+        RegisterClassW(&wc);
+
+        let _ = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+    }
+}
 
 pub fn spawn_ui_process() {
     if let Ok(exe) = std::env::current_exe() {
@@ -27,13 +85,19 @@ pub fn run_daemon(open_ui_on_start: bool) {
     let status_path = app_dir.join("status.json");
     let log_path = app_dir.join("luce-core.log");
 
+    let _ = ensure_icon_png(&app_dir);
+
     let (_, created) = load_or_create_config(&config_path);
-    append_log(&log_path, "=== Запуск Luce Core v0.8.0 (Фоновый режим) ===");
+    append_log(&log_path, "=== Запуск Luce Core v1.0.2 (Фоновый режим) ===");
+    if let Some(sync_msg) = crate::autostart::sync_path_if_enabled() {
+        append_log(&log_path, &sync_msg);
+    }
     if created {
         append_log(&log_path, "Создан новый файл настроек config.json.");
     }
 
-    // Создаём иконку в трее на главном потоке (обязательно для Windows!)
+    create_shutdown_listener_window();
+
     let tray_menu = Menu::new();
     let open_item = MenuItem::new("Открыть Luce Core", true, None);
     let quit_item = MenuItem::new("Выход", true, None);
@@ -50,7 +114,7 @@ pub fn run_daemon(open_ui_on_start: bool) {
         .build()
         .expect("tray build");
 
-    // Запускаем фоновый поток мониторинга (Heartbeat + Sentinel + AOMEI)
+    let app_dir_bg = app_dir.clone();
     let cfg_path_bg = config_path.clone();
     let status_path_bg = status_path.clone();
     let log_path_bg = log_path.clone();
@@ -61,12 +125,16 @@ pub fn run_daemon(open_ui_on_start: bool) {
         let mut last_heartbeat: Option<Instant> = None;
         let mut last_sentinel: Option<Instant> = None;
         let mut last_aomei: Option<Instant> = None;
-        let mut status = load_status(&status_path_bg);
+        let mut last_drivers: Option<Instant> = None;
+        let mut last_uptime: Option<Instant> = None;
+        let mut last_smart: Option<Instant> = None;
 
         loop {
             let (cfg, _) = load_or_create_config(&cfg_path_bg);
+            let mut status = load_status(&status_path_bg);
+            let mut status_dirty = false;
 
-            // 1. Heartbeat
+            // 1. Проверка связи (Heartbeat)
             if !cfg.device_token.trim().is_empty() {
                 let hb_interval = Duration::from_secs(cfg.heartbeat_interval_minutes.max(1) * 60);
                 let need_hb = match last_heartbeat {
@@ -77,11 +145,11 @@ pub fn run_daemon(open_ui_on_start: bool) {
                     let ok = send_heartbeat(&cfg, &log_path_bg);
                     status.last_heartbeat = Some(Local::now().format("%d.%m.%Y %H:%M").to_string());
                     status.last_heartbeat_ok = Some(ok);
-                    save_status(&status_path_bg, &status);
+                    status_dirty = true;
                     last_heartbeat = Some(Instant::now());
                 }
 
-                // 2. Luce Sentinel (ошибки Windows)
+                // 2. Мониторинг критических ошибок Windows
                 let sentinel_interval = Duration::from_secs(cfg.sentinel_check_seconds.max(15));
                 let need_sentinel = match last_sentinel {
                     None => true,
@@ -91,13 +159,25 @@ pub fn run_daemon(open_ui_on_start: bool) {
                     let sent = check_windows_events(&cfg, &mut sentinel_state, &log_path_bg);
                     if sent > 0 {
                         status.errors_sent_count += sent;
-                        save_status(&status_path_bg, &status);
+                        status_dirty = true;
                     }
                     last_sentinel = Some(Instant::now());
                 }
             }
 
-            // 3. AOMEI Backupper (проверка раз в 10 минут)
+            // 3. Здоровье дисков S.M.A.R.T. (при старте и далее раз в 6 часов, тревога безусловно)
+            let smart_interval = Duration::from_secs(6 * 3600);
+            let need_smart = match last_smart {
+                None => true,
+                Some(t) => t.elapsed() >= smart_interval,
+            };
+            if need_smart {
+                check_smart_disks(&cfg, &mut status, &log_path_bg);
+                status_dirty = true;
+                last_smart = Some(Instant::now());
+            }
+
+            // 4. AOMEI Backupper (проверка раз в 10 минут)
             let aomei_interval = Duration::from_secs(10 * 60);
             let need_aomei = match last_aomei {
                 None => true,
@@ -107,9 +187,38 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 let aomei_text = check_aomei_backups(&cfg, &mut aomei_state, &log_path_bg);
                 if status.aomei_status != aomei_text {
                     status.aomei_status = aomei_text;
-                    save_status(&status_path_bg, &status);
+                    status_dirty = true;
                 }
                 last_aomei = Some(Instant::now());
+            }
+
+            // 5. Проверка новых драйверов (при старте и далее раз в 6 часов)
+            let drivers_interval = Duration::from_secs(6 * 3600);
+            let need_drivers = match last_drivers {
+                None => true,
+                Some(t) => t.elapsed() >= drivers_interval,
+            };
+            if need_drivers {
+                check_driver_updates(&cfg, &app_dir_bg, &mut status, &log_path_bg);
+                status_dirty = true;
+                last_drivers = Some(Instant::now());
+            }
+
+            // 6. Накопившаяся усталость Windows (раз в 1 час)
+            let uptime_interval = Duration::from_secs(3600);
+            let need_uptime = match last_uptime {
+                None => true,
+                Some(t) => t.elapsed() >= uptime_interval,
+            };
+            if need_uptime {
+                if check_uptime_alert(&cfg, &app_dir_bg, &mut status, &log_path_bg) {
+                    status_dirty = true;
+                }
+                last_uptime = Some(Instant::now());
+            }
+
+            if status_dirty {
+                save_status(&status_path_bg, &status);
             }
 
             thread::sleep(Duration::from_secs(2));
@@ -120,7 +229,6 @@ pub fn run_daemon(open_ui_on_start: bool) {
         spawn_ui_process();
     }
 
-    // Главный цикл сообщений Windows (благодаря ему клики и меню в трее работают на 100%)
     let menu_rx = MenuEvent::receiver();
     let tray_rx = TrayIconEvent::receiver();
 
@@ -137,6 +245,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
             if event.id == open_id {
                 spawn_ui_process();
             } else if event.id == quit_id {
+                let (cfg, _) = load_or_create_config(&config_path);
+                send_shutdown(&cfg, &log_path);
                 append_log(&log_path, "Выход из Luce Core через меню трея.");
                 std::process::exit(0);
             }

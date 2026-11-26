@@ -2,12 +2,18 @@
 
 mod aomei;
 mod autostart;
+mod cleaner;
 mod config;
 mod daemon;
+mod drivers;
 mod icon;
 mod network;
 mod sentinel;
+mod smart;
+mod toast;
 mod ui;
+mod updater;
+mod uptime;
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -30,7 +36,6 @@ fn main() {
     let is_minimized = args.iter().any(|a| a == "--minimized");
 
     if is_ui {
-        // Не открываем 10 окон одновременно
         if !acquire_single_instance("Local\\LuceCoreUiMutex") {
             return;
         }
@@ -38,7 +43,6 @@ fn main() {
         return;
     }
 
-    // Если фоновый сторож уже запущен — просто открываем окно и выходим
     if !acquire_single_instance("Local\\LuceCoreDaemonMutex") {
         if !is_minimized {
             daemon::spawn_ui_process();

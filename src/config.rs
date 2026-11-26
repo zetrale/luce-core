@@ -11,32 +11,58 @@ pub struct Config {
     pub heartbeat_interval_minutes: u64,
     #[serde(default = "default_sentinel_interval")]
     pub sentinel_check_seconds: u64,
-    #[serde(default = "default_aomei_enabled")]
+    #[serde(default)]
+    pub offline_alerts_enabled: bool,
+
+    // AOMEI Backupper
+    #[serde(default)]
     pub aomei_enabled: bool,
     #[serde(default)]
     pub aomei_backup_dir: String,
     #[serde(default = "default_aomei_max_age")]
     pub aomei_max_age_days: u64,
-    #[serde(default)]
-    pub aomei_rotation_enabled: bool,
-    #[serde(default = "default_aomei_keep_count")]
-    pub aomei_keep_count: usize,
+
+    // Проверка обновлений драйверов
+    #[serde(default = "default_true")]
+    pub track_nvidia_gpu: bool,
+    #[serde(default = "default_true")]
+    pub track_amd_gpu: bool,
+    #[serde(default = "default_true")]
+    pub track_intel_chipset: bool,
+    #[serde(default = "default_true")]
+    pub track_amd_chipset: bool,
+    #[serde(default = "default_true")]
+    pub driver_delay_3_days: bool,
+    #[serde(default = "default_true")]
+    pub driver_notify_windows: bool,
+    #[serde(default = "default_true")]
+    pub driver_notify_telegram: bool,
+
+    // Накопившаяся усталость Windows
+    #[serde(default = "default_true")]
+    pub uptime_alert_enabled: bool,
+    #[serde(default = "default_uptime_days")]
+    pub uptime_max_days: u64,
+    #[serde(default = "default_true")]
+    pub uptime_notify_windows: bool,
+    #[serde(default = "default_true")]
+    pub uptime_notify_telegram: bool,
 }
 
 fn default_sentinel_interval() -> u64 {
     60
 }
 
-fn default_aomei_enabled() -> bool {
-    false
-}
-
 fn default_aomei_max_age() -> u64 {
     7
 }
 
-fn default_aomei_keep_count() -> usize {
-    2
+fn default_uptime_days() -> u64 {
+    10
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -49,21 +75,88 @@ impl Default for Config {
             chat_id: "".to_string(),
             heartbeat_interval_minutes: 60,
             sentinel_check_seconds: 60,
+            offline_alerts_enabled: false,
             aomei_enabled: false,
             aomei_backup_dir: String::new(),
             aomei_max_age_days: 7,
-            aomei_rotation_enabled: false,
-            aomei_keep_count: 2,
+            track_nvidia_gpu: true,
+            track_amd_gpu: true,
+            track_intel_chipset: true,
+            track_amd_chipset: true,
+            driver_delay_3_days: true,
+            driver_notify_windows: true,
+            driver_notify_telegram: true,
+            uptime_alert_enabled: true,
+            uptime_max_days: 10,
+            uptime_notify_windows: true,
+            uptime_notify_telegram: true,
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct DiskInfo {
+    pub name: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub bus_type: String,
+    #[serde(default)]
+    pub size_label: String,
+    #[serde(default)]
+    pub temperature: Option<u32>,
+    #[serde(default)]
+    pub wear_percent: Option<u32>,
+    #[serde(default)]
+    pub power_on_hours: Option<u64>,
+    #[serde(default = "default_true")]
+    pub healthy: bool,
+    #[serde(default)]
+    pub status_label: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RuntimeStatus {
     pub last_heartbeat: Option<String>,
     pub last_heartbeat_ok: Option<bool>,
     pub errors_sent_count: u32,
+    #[serde(default)]
     pub aomei_status: String,
+    #[serde(default)]
+    pub driver_status: String,
+    #[serde(default)]
+    pub notified_drivers: Vec<String>,
+    #[serde(default)]
+    pub last_uptime_alert_ts: i64,
+    #[serde(default)]
+    pub disks: Vec<DiskInfo>,
+    #[serde(default)]
+    pub disk_health_summary: String,
+    #[serde(default = "default_true")]
+    pub disk_health_ok: bool,
+    #[serde(default)]
+    pub alerted_smart_disks: Vec<String>,
+    #[serde(default)]
+    pub last_cache_cleanup: Option<String>,
+}
+
+impl Default for RuntimeStatus {
+    fn default() -> Self {
+        Self {
+            last_heartbeat: None,
+            last_heartbeat_ok: None,
+            errors_sent_count: 0,
+            aomei_status: String::new(),
+            driver_status: String::new(),
+            notified_drivers: Vec::new(),
+            last_uptime_alert_ts: 0,
+            disks: Vec::new(),
+            disk_health_summary: String::new(),
+            disk_health_ok: true,
+            alerted_smart_disks: Vec::new(),
+            last_cache_cleanup: None,
+        }
+    }
 }
 
 pub fn get_app_dir() -> PathBuf {

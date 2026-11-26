@@ -22,7 +22,6 @@ impl AomeiState {
 }
 
 struct BackupFile {
-    path: PathBuf,
     name: String,
     size_bytes: u64,
     modified: SystemTime,
@@ -38,23 +37,9 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &PathBuf) -> String {
-    if !cfg.aomei_enabled {
-        return "Отключено".to_string();
-    }
-
-    let dir_str = cfg.aomei_backup_dir.trim();
-    if dir_str.is_empty() {
-        return "Не указана папка бэкапов".to_string();
-    }
-
-    let dir_path = PathBuf::from(dir_str);
-    if !dir_path.exists() || !dir_path.is_dir() {
-        return "Папка не найдена".to_string();
-    }
-
+fn scan_backup_files(dir_path: &PathBuf) -> Vec<BackupFile> {
     let mut files: Vec<BackupFile> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir_path) {
+    if let Ok(entries) = fs::read_dir(dir_path) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -76,7 +61,6 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
                         .unwrap_or("backup")
                         .to_string();
                     files.push(BackupFile {
-                        path,
                         name,
                         size_bytes: meta.len(),
                         modified,
@@ -85,10 +69,63 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
             }
         }
     }
-
-    // Сортируем: самый новый файл первый
     files.sort_by(|a, b| b.modified.cmp(&a.modified));
+    files
+}
 
+/// Мгновенная проверка статуса без отправки уведомлений (для UI при сохранении настроек)
+pub fn inspect_aomei_status(cfg: &Config) -> String {
+    if !cfg.aomei_enabled {
+        return "Отключено".to_string();
+    }
+
+    let dir_str = cfg.aomei_backup_dir.trim();
+    if dir_str.is_empty() {
+        return "Не указана папка бэкапов".to_string();
+    }
+
+    let dir_path = PathBuf::from(dir_str);
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return "Папка не найдена".to_string();
+    }
+
+    let files = scan_backup_files(&dir_path);
+    if files.is_empty() {
+        return "Файлы .adi / .afi не найдены".to_string();
+    }
+
+    let newest = &files[0];
+    let age = SystemTime::now()
+        .duration_since(newest.modified)
+        .unwrap_or(Duration::ZERO);
+    let max_age = Duration::from_secs(cfg.aomei_max_age_days.max(1) * 24 * 3600);
+    let dt: DateTime<Local> = newest.modified.into();
+    let date_label = dt.format("%d.%m.%Y %H:%M").to_string();
+    let size_label = format_size(newest.size_bytes);
+
+    if age > max_age {
+        format!("Просрочен ({} · {})", date_label, size_label)
+    } else {
+        format!("ОК ({} · {})", date_label, size_label)
+    }
+}
+
+pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &PathBuf) -> String {
+    if !cfg.aomei_enabled {
+        return "Отключено".to_string();
+    }
+
+    let dir_str = cfg.aomei_backup_dir.trim();
+    if dir_str.is_empty() {
+        return "Не указана папка бэкапов".to_string();
+    }
+
+    let dir_path = PathBuf::from(dir_str);
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return "Папка не найдена".to_string();
+    }
+
+    let files = scan_backup_files(&dir_path);
     let now_sys = SystemTime::now();
     let now_str = Local::now().format("%d.%m.%Y %H:%M");
     let max_age = Duration::from_secs(cfg.aomei_max_age_days.max(1) * 24 * 3600);
@@ -117,15 +154,11 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
     let date_label = dt.format("%d.%m.%Y %H:%M").to_string();
     let size_label = format_size(newest.size_bytes);
 
-    // При первом запуске просто запоминаем текущий самый новый файл, чтобы не спамить старыми
     if !state.initialized {
         state.last_notified_file = Some(newest.name.clone());
         state.initialized = true;
     } else if age >= Duration::from_secs(120) && newest.size_bytes > 0 {
-        let is_new = state
-            .last_notified_file
-            .as_deref()
-            != Some(newest.name.as_str());
+        let is_new = state.last_notified_file.as_deref() != Some(newest.name.as_str());
 
         if is_new {
             append_log(
@@ -141,25 +174,9 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
             }
             state.last_notified_file = Some(newest.name.clone());
             state.last_overdue_alert = None;
-
-            // Безопасная ротация (если включена пользователем)
-            if cfg.aomei_rotation_enabled {
-                let keep = cfg.aomei_keep_count.max(1);
-                if files.len() > keep {
-                    for old in &files[keep..] {
-                        if fs::remove_file(&old.path).is_ok() {
-                            append_log(
-                                log_path,
-                                &format!("AOMEI ротация: удалён старый бэкап {}.", old.name),
-                            );
-                        }
-                    }
-                }
-            }
         }
     }
 
-    // Проверка просрочки
     if age > max_age {
         let days = age.as_secs() / 86400;
         let should_alert = match state.last_overdue_alert {
