@@ -2,7 +2,7 @@
 
 Лёгкая портативная утилита для Windows, которая тихо следит за стабильностью системы, здоровьем дисков, драйверами и резервными копиями, отправляя уведомления в Telegram и всплывающие окна Windows.
 
-![Главный экран Luce Core](assets/preview.png)
+<img width="758" height="711" alt="image" src="https://github.com/user-attachments/assets/b41070a9-eca0-410b-adf7-02605075fba3" />
 
 ## Ключевые особенности
 
