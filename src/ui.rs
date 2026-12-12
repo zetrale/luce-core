@@ -1,6 +1,6 @@
 use crate::aomei::inspect_aomei_status;
 use crate::autostart;
-use crate::cleaner::run_cache_cleanup;
+use crate::cleaner::{run_cache_cleanup, run_recycle_bin_cleanup, run_windows_update_cleanup};
 use crate::config::{
     append_log, get_app_dir, load_or_create_config, load_status, read_recent_logs, save_config,
     save_status, Config, DiskInfo, RuntimeStatus,
@@ -8,7 +8,8 @@ use crate::config::{
 use crate::drivers::{check_driver_updates, detect_installed_drivers, format_detected_summary};
 use crate::icon::generate_luce_icon_rgba;
 use crate::network::{
-    open_url, send_heartbeat, send_notify, send_unlink, PairStartResponse, PairStatusResponse,
+    format_network_error, get_retry, open_url, post_json_retry, send_heartbeat, send_notify,
+    send_unlink, PairStartResponse, PairStatusResponse,
 };
 use crate::smart::check_smart_disks;
 use crate::toast::send_windows_toast;
@@ -31,14 +32,21 @@ enum Tab {
     Settings,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum CleanupKind {
+    Cache,
+    WindowsUpdate,
+    RecycleBin,
+}
+
 struct UiShared {
     config: Config,
     is_pairing: bool,
     pairing_status: String,
     is_sending_test: bool,
     win_toast_sent_at: Option<Instant>,
-    is_cleaning_cache: bool,
-    cache_cleanup_result: Option<String>,
+    active_cleanup: Option<CleanupKind>,
+    cleanup_result: Option<(String, bool)>,
     is_refreshing_data: bool,
     available_update: Option<UpdateInfo>,
     update_dismissed: bool,
@@ -65,8 +73,14 @@ struct LuceApp {
     last_refresh: Instant,
     active_tab: Tab,
 
+    // Автоподстройка окна
+    auto_size_frames: u8,
+    last_sized_disk_count: usize,
+    last_sized_linked: bool,
+
     // Основные настройки
     edit_device_name: String,
+    edit_server_url: String,
     edit_heartbeat_str: String,
     edit_sentinel_str: String,
     edit_silent_mode: bool,
@@ -116,6 +130,7 @@ impl LuceApp {
         let detected_drivers_summary = format_detected_summary(&detected);
 
         let edit_device_name = cfg.device_name.clone();
+        let edit_server_url = cfg.server_url.clone();
         let edit_heartbeat_str = cfg.heartbeat_interval_minutes.to_string();
         let edit_sentinel_str = cfg.sentinel_check_seconds.to_string();
         let edit_silent_mode = !cfg.offline_alerts_enabled;
@@ -137,7 +152,13 @@ impl LuceApp {
         let edit_aomei_dir = cfg.aomei_backup_dir.clone();
         let edit_aomei_days_str = cfg.aomei_max_age_days.to_string();
 
-        let initial_cache_res = status.last_cache_cleanup.clone();
+        let initial_cleanup_res = status
+            .last_cache_cleanup
+            .clone()
+            .map(|s| (s, true));
+        let initial_disk_count = status.disks.len();
+        let initial_linked = !cfg.device_token.trim().is_empty();
+        let retry_hb_on_start = initial_linked && status.last_heartbeat_ok == Some(false);
         let cfg_for_bg = cfg.clone();
 
         let shared = Arc::new(Mutex::new(UiShared {
@@ -146,8 +167,8 @@ impl LuceApp {
             pairing_status: String::new(),
             is_sending_test: false,
             win_toast_sent_at: None,
-            is_cleaning_cache: false,
-            cache_cleanup_result: initial_cache_res,
+            active_cleanup: None,
+            cleanup_result: initial_cleanup_res,
             is_refreshing_data: false,
             available_update: None,
             update_dismissed: false,
@@ -155,12 +176,17 @@ impl LuceApp {
             update_error: String::new(),
         }));
 
-        // В фоне при открытии окна: обновляем расширенную телеметрию S.M.A.R.T. дисков и проверяем релизы GitHub
+        // В фоне при открытии окна: обновляем S.M.A.R.T., при необходимости перепроверяем связь и релизы GitHub
         let shared_bg = Arc::clone(&shared);
         let status_path_bg = status_path.clone();
         let log_path_bg = log_path.clone();
         thread::spawn(move || {
             let mut st_disk = load_status(&status_path_bg);
+            if retry_hb_on_start {
+                let ok = send_heartbeat(&cfg_for_bg, &log_path_bg);
+                st_disk.last_heartbeat = Some(Local::now().format("%d.%m.%Y %H:%M").to_string());
+                st_disk.last_heartbeat_ok = Some(ok);
+            }
             check_smart_disks(&cfg_for_bg, &mut st_disk, &log_path_bg);
             save_status(&status_path_bg, &st_disk);
 
@@ -180,7 +206,11 @@ impl LuceApp {
             detected_drivers_summary,
             last_refresh: Instant::now(),
             active_tab: Tab::Overview,
+            auto_size_frames: 3,
+            last_sized_disk_count: initial_disk_count,
+            last_sized_linked: initial_linked,
             edit_device_name,
+            edit_server_url,
             edit_heartbeat_str,
             edit_sentinel_str,
             edit_silent_mode,
@@ -256,28 +286,36 @@ impl LuceApp {
         }
     }
 
-    fn trigger_cache_cleanup(&self) {
+    fn trigger_cleanup(&self, kind: CleanupKind) {
         let shared = Arc::clone(&self.shared);
         let log_path = self.log_path.clone();
         let status_path = self.status_path.clone();
 
         {
             let mut st = shared.lock().unwrap();
-            if st.is_cleaning_cache {
+            if st.active_cleanup.is_some() {
                 return;
             }
-            st.is_cleaning_cache = true;
+            st.active_cleanup = Some(kind);
         }
 
         thread::spawn(move || {
-            let result = run_cache_cleanup(&log_path);
+            let result = match kind {
+                CleanupKind::Cache => run_cache_cleanup(&log_path),
+                CleanupKind::WindowsUpdate => run_windows_update_cleanup(&log_path),
+                CleanupKind::RecycleBin => run_recycle_bin_cleanup(&log_path),
+            };
+            let is_ok = !result.starts_with("Требуются права")
+                && !result.starts_with("Не удалось")
+                && !result.starts_with("Файлы обновлений заняты");
+
             let mut disk_st = load_status(&status_path);
             disk_st.last_cache_cleanup = Some(result.clone());
             save_status(&status_path, &disk_st);
 
             let mut st = shared.lock().unwrap();
-            st.cache_cleanup_result = Some(result);
-            st.is_cleaning_cache = false;
+            st.cleanup_result = Some((result, is_ok));
+            st.active_cleanup = None;
         });
     }
 
@@ -298,6 +336,11 @@ impl LuceApp {
 
         thread::spawn(move || {
             let mut st_disk = load_status(&status_path);
+            if !cfg.device_token.trim().is_empty() {
+                let ok = send_heartbeat(&cfg, &log_path);
+                st_disk.last_heartbeat = Some(Local::now().format("%d.%m.%Y %H:%M").to_string());
+                st_disk.last_heartbeat_ok = Some(ok);
+            }
             st_disk.aomei_status = inspect_aomei_status(&cfg);
             check_smart_disks(&cfg, &mut st_disk, &log_path);
             check_driver_updates(&cfg, &app_dir, &mut st_disk, &log_path);
@@ -342,6 +385,7 @@ impl LuceApp {
     fn start_pairing(&self) {
         let shared = Arc::clone(&self.shared);
         let config_path = self.config_path.clone();
+        let status_path = self.status_path.clone();
         let log_path = self.log_path.clone();
 
         {
@@ -360,28 +404,30 @@ impl LuceApp {
             };
 
             append_log(&log_path, "Начинаю привязку Telegram...");
-            let start_url = format!("{}/pair/start", server_url.trim_end_matches('/'));
+            let start_url = format!("{}/pair/start", server_url.trim().trim_end_matches('/'));
             let payload = ureq::json!({ "device": device_name });
 
-            let start_resp: PairStartResponse = match ureq::post(&start_url).send_json(payload) {
-                Ok(resp) => match resp.into_json() {
-                    Ok(data) => data,
+            let start_resp: PairStartResponse =
+                match post_json_retry(&start_url, None, payload, 3) {
+                    Ok(resp) => match resp.into_json() {
+                        Ok(data) => data,
+                        Err(e) => {
+                            append_log(&log_path, &format!("Ошибка ответа сервера: {}", e));
+                            let mut st = shared.lock().unwrap();
+                            st.is_pairing = false;
+                            st.pairing_status = "Ошибка ответа сервера".to_string();
+                            return;
+                        }
+                    },
                     Err(e) => {
-                        append_log(&log_path, &format!("Ошибка ответа сервера: {}", e));
+                        let msg = format_network_error(&e);
+                        append_log(&log_path, &format!("Нет связи с сервером: {}", msg));
                         let mut st = shared.lock().unwrap();
                         st.is_pairing = false;
-                        st.pairing_status = "Ошибка ответа сервера".to_string();
+                        st.pairing_status = "Нет связи с сервером (подробности в Журнале)".to_string();
                         return;
                     }
-                },
-                Err(e) => {
-                    append_log(&log_path, &format!("Нет связи с сервером: {}", e));
-                    let mut st = shared.lock().unwrap();
-                    st.is_pairing = false;
-                    st.pairing_status = "Нет связи с сервером".to_string();
-                    return;
-                }
-            };
+                };
 
             {
                 let mut st = shared.lock().unwrap();
@@ -391,13 +437,13 @@ impl LuceApp {
 
             let status_url = format!(
                 "{}/pair/status?code={}",
-                server_url.trim_end_matches('/'),
+                server_url.trim().trim_end_matches('/'),
                 start_resp.code
             );
 
             for _ in 0..90 {
                 thread::sleep(Duration::from_secs(2));
-                if let Ok(resp) = ureq::get(&status_url).call() {
+                if let Ok(resp) = get_retry(&status_url, 2) {
                     if let Ok(status) = resp.into_json::<PairStatusResponse>() {
                         if status.linked {
                             if let (Some(chat_id), Some(token)) =
@@ -413,7 +459,12 @@ impl LuceApp {
                                     st.config.clone()
                                 };
                                 append_log(&log_path, "Telegram успешно привязан!");
-                                send_heartbeat(&cfg_clone, &log_path);
+                                let ok = send_heartbeat(&cfg_clone, &log_path);
+                                let mut disk_st = load_status(&status_path);
+                                disk_st.last_heartbeat =
+                                    Some(Local::now().format("%d.%m.%Y %H:%M").to_string());
+                                disk_st.last_heartbeat_ok = Some(ok);
+                                save_status(&status_path, &disk_st);
                                 return;
                             }
                         }
@@ -443,7 +494,9 @@ impl LuceApp {
         thread::spawn(move || {
             let now = Local::now().format("%d.%m.%Y %H:%M");
             let msg = format!(
-                "🟢 <b>TEST</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nСвязь с Luce Core работает исправно.",
+                "🟢 <b>TEST</b>  ·  <b>{}</b>  ·  <code>{}</code>
+
+Связь с Luce Core работает исправно.",
                 cfg.device_name, now
             );
             send_notify(&cfg, &log_path, &msg);
@@ -499,28 +552,64 @@ fn render_disk_item(ui: &mut egui::Ui, disk: &DiskInfo) {
         egui::Color32::from_rgb(248, 113, 113)
     };
     let border_col = if disk.healthy {
-        egui::Color32::from_rgb(34, 34, 34)
+        egui::Color32::from_rgb(32, 32, 32)
     } else {
         egui::Color32::from_rgb(150, 45, 45)
     };
 
-    egui::Frame::none()
-        .fill(egui::Color32::from_rgb(13, 13, 13))
+    let mut meta_parts = Vec::new();
+    if !disk.bus_type.is_empty() && !disk.media_type.is_empty() {
+        meta_parts.push(format!("{} {}", disk.bus_type, disk.media_type));
+    } else if !disk.media_type.is_empty() {
+        meta_parts.push(disk.media_type.clone());
+    } else if !disk.bus_type.is_empty() {
+        meta_parts.push(disk.bus_type.clone());
+    }
+    if !disk.size_label.is_empty() {
+        meta_parts.push(disk.size_label.clone());
+    }
+    if let Some(temp) = disk.temperature {
+        meta_parts.push(format!("{}°C", temp));
+    }
+
+    let mut tooltip_lines = vec![format!("Накопитель: {}", disk.name)];
+    if !meta_parts.is_empty() {
+        tooltip_lines.push(format!("Параметры: {}", meta_parts.join(" · ")));
+    }
+    if let Some(hours) = disk.power_on_hours {
+        tooltip_lines.push(format!("Время наработки: {} ч.", hours));
+    }
+    if let Some(wear) = disk.wear_percent {
+        tooltip_lines.push(format!("Остаток ресурса SSD: {}%", 100u32.saturating_sub(wear)));
+    }
+    tooltip_lines.push(format!("Состояние: {}", disk.status_label));
+    let tooltip_text = tooltip_lines.join("\n");
+
+    let frame_resp = egui::Frame::none()
+        .fill(egui::Color32::from_rgb(14, 14, 14))
         .stroke(egui::Stroke::new(1.0_f32, border_col))
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+        .rounding(egui::Rounding::same(5.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // Верхняя строка: индикатор + модель диска справа бейдж статуса
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").size(9.5).color(accent));
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(egui::RichText::new("●").size(8.5).color(accent));
                 ui.label(
                     egui::RichText::new(&disk.name)
-                        .size(13.0)
+                        .size(12.5)
                         .strong()
                         .color(egui::Color32::from_rgb(242, 242, 242)),
                 );
+
+                if !meta_parts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("·  {}", meta_parts.join(" · ")))
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(145, 145, 145)),
+                    );
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let badge_bg = if disk.healthy {
@@ -532,88 +621,57 @@ fn render_disk_item(ui: &mut egui::Ui, disk: &DiskInfo) {
                         .fill(badge_bg)
                         .stroke(egui::Stroke::new(1.0_f32, accent.linear_multiply(0.45)))
                         .rounding(egui::Rounding::same(4.0))
-                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                        .inner_margin(egui::Margin::symmetric(6.0, 1.5))
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(&disk.status_label)
-                                    .size(10.5)
+                                    .size(10.0)
                                     .strong()
                                     .color(accent),
                             );
                         });
-                });
-            });
-
-            // Нижняя строка: характеристики и телеметрия (интерфейс, объём, температура, ресурс SSD)
-            let mut meta_parts = Vec::new();
-            if !disk.bus_type.is_empty() && !disk.media_type.is_empty() {
-                meta_parts.push(format!("{} {}", disk.bus_type, disk.media_type));
-            } else if !disk.media_type.is_empty() {
-                meta_parts.push(disk.media_type.clone());
-            } else if !disk.bus_type.is_empty() {
-                meta_parts.push(disk.bus_type.clone());
-            }
-            if !disk.size_label.is_empty() {
-                meta_parts.push(disk.size_label.clone());
-            }
-            if let Some(temp) = disk.temperature {
-                meta_parts.push(format!("Температура: {} °C", temp));
-            }
-            if let Some(hours) = disk.power_on_hours {
-                meta_parts.push(format!("Наработка: {} ч.", hours));
-            }
-
-            if !meta_parts.is_empty() || disk.wear_percent.is_some() {
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    if !meta_parts.is_empty() {
-                        ui.label(
-                            egui::RichText::new(meta_parts.join("  ·  "))
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(148, 148, 148)),
-                        );
-                    }
 
                     if let Some(wear) = disk.wear_percent {
                         let remaining = 100u32.saturating_sub(wear);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let bar_w = 56.0_f32;
-                            let bar_h = 6.0_f32;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(bar_w, bar_h),
-                                egui::Sense::hover(),
-                            );
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                rect,
-                                egui::Rounding::same(3.0),
-                                egui::Color32::from_rgb(36, 36, 36),
-                            );
-                            let fill_w = (bar_w * (remaining as f32 / 100.0)).max(2.0);
-                            let fill_rect = egui::Rect::from_min_size(
-                                rect.min,
-                                egui::vec2(fill_w, bar_h),
-                            );
-                            let bar_col = if remaining >= 30 {
-                                egui::Color32::from_rgb(74, 222, 128)
-                            } else if remaining >= 15 {
-                                egui::Color32::from_rgb(250, 204, 21)
-                            } else {
-                                egui::Color32::from_rgb(248, 113, 113)
-                            };
-                            painter.rect_filled(fill_rect, egui::Rounding::same(3.0), bar_col);
+                        ui.add_space(6.0);
+                        let bar_w = 42.0_f32;
+                        let bar_h = 5.0_f32;
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(bar_w, bar_h),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            rect,
+                            egui::Rounding::same(2.5),
+                            egui::Color32::from_rgb(36, 36, 36),
+                        );
+                        let fill_w = (bar_w * (remaining as f32 / 100.0)).max(2.0);
+                        let fill_rect = egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2(fill_w, bar_h),
+                        );
+                        let bar_col = if remaining >= 30 {
+                            egui::Color32::from_rgb(74, 222, 128)
+                        } else if remaining >= 15 {
+                            egui::Color32::from_rgb(250, 204, 21)
+                        } else {
+                            egui::Color32::from_rgb(248, 113, 113)
+                        };
+                        painter.rect_filled(fill_rect, egui::Rounding::same(2.5), bar_col);
 
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(format!("Ресурс: {}%", remaining))
-                                    .size(11.5)
-                                    .color(egui::Color32::from_rgb(175, 175, 175)),
-                            );
-                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("{}%", remaining))
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(165, 165, 165)),
+                        );
                     }
                 });
-            }
+            });
         });
+
+    frame_resp.response.on_hover_text(tooltip_text);
 }
 
 fn log_line_color(line: &str) -> egui::Color32 {
@@ -629,6 +687,7 @@ fn log_line_color(line: &str) -> egui::Color32 {
     } else if lower.contains("успешно")
         || lower.contains("отправлен")
         || lower.contains("очищено")
+        || lower.contains("очищен")
         || lower.contains("обновлены")
         || lower.contains("обновлён")
         || lower.contains("включён")
@@ -644,7 +703,7 @@ fn log_line_color(line: &str) -> egui::Color32 {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Ok(font_data) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+    if let Ok(font_data) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts
             .font_data
             .insert("segoe_ui".to_owned(), egui::FontData::from_owned(font_data));
@@ -652,7 +711,7 @@ fn setup_fonts(ctx: &egui::Context) {
             vec.insert(0, "segoe_ui".to_owned());
         }
     }
-    if let Ok(mono_data) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
+    if let Ok(mono_data) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
         fonts
             .font_data
             .insert("consolas".to_owned(), egui::FontData::from_owned(mono_data));
@@ -706,7 +765,7 @@ fn card_frame() -> egui::Frame {
         .fill(egui::Color32::from_rgb(18, 18, 18))
         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 38, 38)))
         .rounding(egui::Rounding::same(8.0))
-        .inner_margin(egui::Margin::same(14.0))
+        .inner_margin(egui::Margin::same(13.0))
 }
 
 fn primary_button(text: &str) -> egui::Button<'_> {
@@ -795,8 +854,8 @@ impl eframe::App for LuceApp {
             pairing_status,
             is_sending_test,
             win_toast_recent,
-            is_cleaning_cache,
-            cache_cleanup_result,
+            active_cleanup,
+            cleanup_result,
             is_refreshing_data,
             available_update,
             update_dismissed,
@@ -814,8 +873,8 @@ impl eframe::App for LuceApp {
                 st.pairing_status.clone(),
                 st.is_sending_test,
                 toast_recent,
-                st.is_cleaning_cache,
-                st.cache_cleanup_result.clone(),
+                st.active_cleanup,
+                st.cleanup_result.clone(),
                 st.is_refreshing_data,
                 st.available_update.clone(),
                 st.update_dismissed,
@@ -825,12 +884,20 @@ impl eframe::App for LuceApp {
         };
         let is_linked = !cfg.device_token.trim().is_empty();
 
+        if self.status.disks.len() != self.last_sized_disk_count
+            || is_linked != self.last_sized_linked
+        {
+            self.last_sized_disk_count = self.status.disks.len();
+            self.last_sized_linked = is_linked;
+            self.auto_size_frames = 2;
+        }
+
         // Верхняя панель
-        egui::TopBottomPanel::top("top_header")
+        let header_resp = egui::TopBottomPanel::top("top_header")
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(12, 12, 12))
-                    .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+                    .inner_margin(egui::Margin::symmetric(18.0, 12.0))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(30, 30, 30))),
             )
             .show(ctx, |ui| {
@@ -848,7 +915,7 @@ impl eframe::App for LuceApp {
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     for (tab, label) in [
@@ -873,7 +940,10 @@ impl eframe::App for LuceApp {
                         };
 
                         if ui.add_sized([98.0, 28.0], btn).clicked() {
-                            self.active_tab = tab;
+                            if self.active_tab != tab {
+                                self.active_tab = tab;
+                                self.auto_size_frames = 2;
+                            }
                             self.settings_notice.clear();
                             self.logs_notice.clear();
                             self.active_help = None;
@@ -894,456 +964,563 @@ impl eframe::App for LuceApp {
                     });
                 });
             });
+        let header_height = header_resp.response.rect.height();
 
         // Основная область
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(10, 10, 10))
-                    .inner_margin(egui::Margin::same(18.0)),
+                    .inner_margin(egui::Margin::same(16.0)),
             )
             .show(ctx, |ui| match self.active_tab {
                 Tab::Overview => {
-                    egui::ScrollArea::vertical()
+                    let scroll_out = egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            // 1. Карточка СОСТОЯНИЕ
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("СОСТОЯНИЕ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let refresh_label = if is_refreshing_data {
-                                                "Обновление..."
-                                            } else {
-                                                "↻ Обновить"
-                                            };
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(refresh_label)
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(215, 215, 215)),
-                                            )
-                                            .fill(egui::Color32::from_rgb(26, 26, 26))
-                                            .stroke(egui::Stroke::new(
-                                                1.0_f32,
-                                                egui::Color32::from_rgb(52, 52, 52),
-                                            ))
-                                            .rounding(egui::Rounding::same(5.0));
-
-                                            if ui
-                                                .add_enabled_ui(!is_refreshing_data, |ui| {
-                                                    ui.add_sized([102.0, 22.0], btn)
-                                                })
-                                                .inner
-                                                .on_hover_text("Принудительно перепроверить диски, драйверы и папку AOMEI")
-                                                .clicked()
-                                            {
-                                                self.trigger_manual_refresh();
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add_space(10.0);
-
-                                egui::Grid::new("status_grid")
-                                    .num_columns(2)
-                                    .spacing([24.0, 10.0])
-                                    .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                // 1. Карточка СОСТОЯНИЕ
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("Компьютер:")
-                                                .color(egui::Color32::from_rgb(150, 150, 150)),
+                                            egui::RichText::new("СОСТОЯНИЕ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
                                         );
-                                        ui.label(egui::RichText::new(&cfg.device_name).strong());
-                                        ui.end_row();
 
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Проверка связи:")
-                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
-                                            );
-                                            self.render_help_badge(
-                                                ui,
-                                                "help_overview_hb",
-                                                "Что такое «Проверка связи»?",
-                                                "Программа периодически сообщает серверу, что компьютер включён и работает.\n\n• В тихом режиме (для ноутбуков и домашних ПК) бот не беспокоит при выключении.\n• В режиме 24/7 бот пришлёт уведомление, если компьютер пропал со связи.",
-                                            );
-                                        });
-                                        let mode_note = if cfg.offline_alerts_enabled {
-                                            "режим 24/7"
-                                        } else {
-                                            "тихий режим"
-                                        };
-                                        let hb_text = match (
-                                            &self.status.last_heartbeat,
-                                            self.status.last_heartbeat_ok,
-                                        ) {
-                                            (Some(t), Some(true)) => {
-                                                format!("{} (ОК · {})", t, mode_note)
-                                            }
-                                            (Some(t), Some(false)) => {
-                                                format!("{} (ошибка сети)", t)
-                                            }
-                                            _ => format!("Ещё не отправлялась ({})", mode_note),
-                                        };
-                                        ui.label(hb_text);
-                                        ui.end_row();
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let refresh_label = if is_refreshing_data {
+                                                    "Обновление..."
+                                                } else {
+                                                    "↻ Обновить"
+                                                };
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(refresh_label)
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(
+                                                            215, 215, 215,
+                                                        )),
+                                                )
+                                                .fill(egui::Color32::from_rgb(26, 26, 26))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    egui::Color32::from_rgb(52, 52, 52),
+                                                ))
+                                                .rounding(egui::Rounding::same(5.0));
 
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Мониторинг ошибок:")
-                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
-                                            );
-                                            self.render_help_badge(
-                                                ui,
-                                                "help_overview_errors",
-                                                "Какие ошибки приходят в Telegram?",
-                                                "Бот игнорирует мелкий системный шум и присылает только супер-критические сбои:\n\n• Внезапная потеря питания / перезагрузка (Kernel-Power #41)\n• Синий экран смерти — BSOD (BugCheck #1001)\n• Ошибки диска SSD/HDD (Disk / NTFS / NVMe — #7, #11, #51, #55, #129, #153)\n• Сбой видеодрайвера (Display / NVIDIA / AMD — #4101)\n• Любые системные события уровня CRITICAL",
-                                            );
-                                        });
-                                        ui.label(format!(
-                                            "Только критические (каждые {} сек. · отправлено: {})",
-                                            cfg.sentinel_check_seconds,
-                                            self.status.errors_sent_count
-                                        ));
-                                        ui.end_row();
-
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Без перезагрузки:")
-                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
-                                            );
-                                            self.render_help_badge(
-                                                ui,
-                                                "help_overview_uptime",
-                                                "Зачем следить за временем без перезагрузки?",
-                                                "В Windows кнопка «Завершение работы» уводит систему в быстрый сон, не очищая память и системный кэш.\n\nЕсли компьютер долго не перезагружали через «Перезагрузка», могут накапливаться мелкие глюки и тормоза.",
-                                            );
-                                        });
-                                        let up_str = format_uptime(get_uptime_duration());
-                                        ui.label(up_str);
-                                        ui.end_row();
-
-                                        ui.label(
-                                            egui::RichText::new("Драйверы:")
-                                                .color(egui::Color32::from_rgb(150, 150, 150)),
+                                                if ui
+                                                    .add_enabled_ui(!is_refreshing_data, |ui| {
+                                                        ui.add_sized([102.0, 22.0], btn)
+                                                    })
+                                                    .inner
+                                                    .on_hover_text("Перепроверить связь с сервером, диски, драйверы и папку AOMEI")
+                                                    .clicked()
+                                                {
+                                                    self.trigger_manual_refresh();
+                                                }
+                                            },
                                         );
-                                        let drv_label = if self.status.driver_status.is_empty() {
-                                            self.detected_drivers_summary.clone()
-                                        } else {
-                                            self.status.driver_status.clone()
-                                        };
-                                        ui.label(drv_label);
-                                        ui.end_row();
-
-                                        ui.label(
-                                            egui::RichText::new("AOMEI Backupper:")
-                                                .color(egui::Color32::from_rgb(150, 150, 150)),
-                                        );
-                                        let aomei_label = if !cfg.aomei_enabled {
-                                            "Отключено".to_string()
-                                        } else if self.status.aomei_status.is_empty() {
-                                            inspect_aomei_status(&cfg)
-                                        } else {
-                                            self.status.aomei_status.clone()
-                                        };
-                                        ui.label(aomei_label);
-                                        ui.end_row();
                                     });
-                            });
+                                    ui.add_space(8.0);
 
-                            ui.add_space(12.0);
+                                    egui::Grid::new("status_grid")
+                                        .num_columns(2)
+                                        .spacing([24.0, 8.0])
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Компьютер:")
+                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
+                                            );
+                                            ui.label(egui::RichText::new(&cfg.device_name).strong());
+                                            ui.end_row();
 
-                            // 2. Отдельный блок ЗДОРОВЬЕ ДИСКОВ
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("ЗДОРОВЬЕ ДИСКОВ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
-                                    self.render_help_badge(
-                                        ui,
-                                        "help_smart_disks",
-                                        "Как проверяется здоровье дисков?",
-                                        "Программа считывает встроенную диагностику S.M.A.R.T. всех подключённых накопителей.\n\nЕсли какой-то диск предупредит об износе или скорой поломке — в Telegram сразу придёт тревожное уведомление, чтобы вы успели спасти файлы.",
-                                    );
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let count = self.status.disks.len();
-                                            if count > 0 {
+                                            ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "Накопителей: {}",
-                                                        count
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(130, 130, 130)),
+                                                    egui::RichText::new("Проверка связи:")
+                                                        .color(egui::Color32::from_rgb(
+                                                            150, 150, 150,
+                                                        )),
                                                 );
-                                            }
-                                        },
-                                    );
+                                                self.render_help_badge(
+                                                    ui,
+                                                    "help_overview_hb",
+                                                    "Что такое «Проверка связи»?",
+                                                    "Программа периодически сообщает серверу, что компьютер включён и работает.
+
+• В тихом режиме (для ноутбуков и домашних ПК) бот не беспокоит при выключении.
+• В режиме 24/7 бот пришлёт уведомление, если компьютер пропал со связи.",
+                                                );
+                                            });
+                                            let mode_note = if cfg.offline_alerts_enabled {
+                                                "режим 24/7"
+                                            } else {
+                                                "тихий режим"
+                                            };
+                                            let (hb_text, hb_color) = match (
+                                                &self.status.last_heartbeat,
+                                                self.status.last_heartbeat_ok,
+                                            ) {
+                                                (Some(t), Some(true)) => (
+                                                    format!("{} (ОК · {})", t, mode_note),
+                                                    egui::Color32::from_rgb(242, 242, 242),
+                                                ),
+                                                (Some(t), Some(false)) => (
+                                                    format!("{} (ошибка сети — нажми «Обновить»)", t),
+                                                    egui::Color32::from_rgb(248, 113, 113),
+                                                ),
+                                                _ => (
+                                                    format!("Ещё не отправлялась ({})", mode_note),
+                                                    egui::Color32::from_rgb(242, 242, 242),
+                                                ),
+                                            };
+                                            ui.label(egui::RichText::new(hb_text).color(hb_color));
+                                            ui.end_row();
+
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Мониторинг ошибок:")
+                                                        .color(egui::Color32::from_rgb(
+                                                            150, 150, 150,
+                                                        )),
+                                                );
+                                                self.render_help_badge(
+                                                    ui,
+                                                    "help_overview_errors",
+                                                    "Какие ошибки приходят в Telegram?",
+                                                    "Бот игнорирует мелкий системный шум и присылает только супер-критические сбои:
+
+• Внезапная потеря питания / перезагрузка (Kernel-Power #41)
+• Синий экран смерти — BSOD (BugCheck #1001)
+• Ошибки диска SSD/HDD (Disk / NTFS / NVMe — #7, #11, #51, #55, #129, #153)
+• Сбой видеодрайвера (Display / NVIDIA / AMD — #4101)
+• Любые системные события уровня CRITICAL",
+                                                );
+                                            });
+                                            ui.label(format!(
+                                                "Только критические (каждые {} сек. · отправлено: {})",
+                                                cfg.sentinel_check_seconds,
+                                                self.status.errors_sent_count
+                                            ));
+                                            ui.end_row();
+
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Без перезагрузки:")
+                                                        .color(egui::Color32::from_rgb(
+                                                            150, 150, 150,
+                                                        )),
+                                                );
+                                                self.render_help_badge(
+                                                    ui,
+                                                    "help_overview_uptime",
+                                                    "Зачем следить за временем без перезагрузки?",
+                                                    "В Windows кнопка «Завершение работы» уводит систему в быстрый сон, не очищая память и системный кэш.
+
+Если компьютер долго не перезагружали через «Перезагрузка», могут накапливаться мелкие глюки и тормоза.",
+                                                );
+                                            });
+                                            let up_str = format_uptime(get_uptime_duration());
+                                            ui.label(up_str);
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("Драйверы:")
+                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
+                                            );
+                                            let drv_label = if self.status.driver_status.is_empty() {
+                                                self.detected_drivers_summary.clone()
+                                            } else {
+                                                self.status.driver_status.clone()
+                                            };
+                                            ui.label(drv_label);
+                                            ui.end_row();
+
+                                            ui.label(
+                                                egui::RichText::new("AOMEI Backupper:")
+                                                    .color(egui::Color32::from_rgb(150, 150, 150)),
+                                            );
+                                            let aomei_label = if !cfg.aomei_enabled {
+                                                "Отключено".to_string()
+                                            } else if self.status.aomei_status.is_empty() {
+                                                inspect_aomei_status(&cfg)
+                                            } else {
+                                                self.status.aomei_status.clone()
+                                            };
+                                            ui.label(aomei_label);
+                                            ui.end_row();
+                                        });
                                 });
 
                                 ui.add_space(10.0);
 
-                                if self.status.disks.is_empty() {
-                                    let fallback = if self.status.disk_health_summary.is_empty() {
-                                        "Сканирование накопителей..."
-                                    } else {
-                                        &self.status.disk_health_summary
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(fallback)
-                                            .size(12.5)
-                                            .color(egui::Color32::from_rgb(165, 165, 165)),
-                                    );
-                                } else {
-                                    for (idx, disk) in self.status.disks.iter().enumerate() {
-                                        if idx > 0 {
-                                            ui.add_space(8.0);
-                                        }
-                                        render_disk_item(ui, disk);
-                                    }
-                                }
-                            });
-
-                            ui.add_space(12.0);
-
-                            // 3. Карточка ОЧИСТКА КЭША WINDOWS
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("ОЧИСТКА КЭША WINDOWS")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
-                                    self.render_help_badge(
-                                        ui,
-                                        "help_cache_cleanup",
-                                        "Что именно удаляется при очистке?",
-                                        "Безопасно удаляются только старые (старше 24 часов) временные файлы:\n\n• Папка временных файлов (%TEMP%)\n• Дампы сбоев программ (CrashDumps)\n• Устаревший кэш эскизов Проводника\n\nЗанятые программами файлы и ваши личные папки не затрагиваются.",
-                                    );
-                                });
-                                ui.add_space(10.0);
-
-                                ui.horizontal(|ui| {
-                                    let btn_label = if is_cleaning_cache {
-                                        "Очистка..."
-                                    } else {
-                                        "Очистить кэш"
-                                    };
-                                    if ui
-                                        .add_enabled_ui(!is_cleaning_cache, |ui| {
-                                            ui.add_sized([150.0, 32.0], primary_button(btn_label))
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        self.trigger_cache_cleanup();
-                                    }
-
-                                    ui.add_space(10.0);
-
-                                    if let Some(ref res_text) = cache_cleanup_result {
+                                // 2. Компактный блок ЗДОРОВЬЕ ДИСКОВ
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(res_text)
-                                                .size(12.5)
-                                                .color(egui::Color32::from_rgb(74, 222, 128)),
+                                            egui::RichText::new("ЗДОРОВЬЕ ДИСКОВ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
+                                        );
+                                        self.render_help_badge(
+                                            ui,
+                                            "help_smart_disks",
+                                            "Как проверяется здоровье дисков?",
+                                            "Программа считывает встроенную диагностику S.M.A.R.T. всех подключённых накопителей.
+
+Наведите курсор на строку диска, чтобы увидеть полную наработку и ресурс SSD. При угрозе поломки в Telegram придёт тревога.",
+                                        );
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let count = self.status.disks.len();
+                                                if count > 0 {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Накопителей: {}",
+                                                            count
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(
+                                                            130, 130, 130,
+                                                        )),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    if self.status.disks.is_empty() {
+                                        let fallback = if self.status.disk_health_summary.is_empty()
+                                        {
+                                            "Сканирование накопителей..."
+                                        } else {
+                                            &self.status.disk_health_summary
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(fallback)
+                                                .size(12.0)
+                                                .color(egui::Color32::from_rgb(165, 165, 165)),
+                                        );
+                                    } else {
+                                        for (idx, disk) in self.status.disks.iter().enumerate() {
+                                            if idx > 0 {
+                                                ui.add_space(4.0);
+                                            }
+                                            render_disk_item(ui, disk);
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                // 3. Карточка ОЧИСТКА WINDOWS
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("ОЧИСТКА WINDOWS")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
+                                        );
+                                        self.render_help_badge(
+                                            ui,
+                                            "help_cache_cleanup",
+                                            "Что удаляется при очистке?",
+                                            "• Очистить кэш — удаляет временные файлы (%TEMP%), дампы сбоев (CrashDumps) и старый кэш эскизов Проводника старше 24 часов.
+• Обновления Windows — удаляет скачанные пакеты из C:\\Windows\\SoftwareDistribution\\Download.
+• Очистить корзину — полностью очищает Корзину Windows на всех дисках.",
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+
+                                    let is_busy = active_cleanup.is_some();
+                                    ui.horizontal(|ui| {
+                                        let cache_label =
+                                            if active_cleanup == Some(CleanupKind::Cache) {
+                                                "Очистка кэша..."
+                                            } else {
+                                                "Очистить кэш"
+                                            };
+                                        if ui
+                                            .add_enabled_ui(!is_busy, |ui| {
+                                                ui.add_sized(
+                                                    [145.0, 30.0],
+                                                    primary_button(cache_label),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.trigger_cleanup(CleanupKind::Cache);
+                                        }
+
+                                        ui.add_space(6.0);
+
+                                        let wu_label =
+                                            if active_cleanup == Some(CleanupKind::WindowsUpdate) {
+                                                "Удаление..."
+                                            } else {
+                                                "Обновления Windows"
+                                            };
+                                        if ui
+                                            .add_enabled_ui(!is_busy, |ui| {
+                                                ui.add_sized(
+                                                    [185.0, 30.0],
+                                                    secondary_button(wu_label),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.trigger_cleanup(CleanupKind::WindowsUpdate);
+                                        }
+
+                                        ui.add_space(6.0);
+
+                                        let rb_label =
+                                            if active_cleanup == Some(CleanupKind::RecycleBin) {
+                                                "Очистка..."
+                                            } else {
+                                                "Очистить корзину"
+                                            };
+                                        if ui
+                                            .add_enabled_ui(!is_busy, |ui| {
+                                                ui.add_sized(
+                                                    [165.0, 30.0],
+                                                    secondary_button(rb_label),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.trigger_cleanup(CleanupKind::RecycleBin);
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    if let Some((ref res_text, is_ok)) = cleanup_result {
+                                        let col = if is_ok {
+                                            egui::Color32::from_rgb(74, 222, 128)
+                                        } else {
+                                            egui::Color32::from_rgb(250, 204, 21)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(res_text).size(12.0).color(col),
                                         );
                                     } else {
                                         ui.label(
                                             egui::RichText::new(
-                                                "Удаляет временные файлы старше 24 часов",
+                                                "Временные файлы (%TEMP%), кэш обновлений Windows и Корзина",
                                             )
-                                            .size(12.0)
+                                            .size(11.5)
                                             .color(egui::Color32::from_rgb(145, 145, 145)),
                                         );
                                     }
                                 });
-                            });
 
-                            ui.add_space(12.0);
+                                ui.add_space(10.0);
 
-                            // 4. Карточка УПРАВЛЕНИЕ УВЕДОМЛЕНИЯМИ
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("УПРАВЛЕНИЕ УВЕДОМЛЕНИЯМИ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
+                                // 4. Карточка УПРАВЛЕНИЕ УВЕДОМЛЕНИЯМИ
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("УПРАВЛЕНИЕ УВЕДОМЛЕНИЯМИ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
+                                        );
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let (status_color, status_text) = if is_linked {
-                                                (
-                                                    egui::Color32::from_rgb(74, 222, 128),
-                                                    "TELEGRAM ПОДКЛЮЧЁН",
-                                                )
-                                            } else if is_pairing {
-                                                (
-                                                    egui::Color32::from_rgb(250, 204, 21),
-                                                    "ПОДКЛЮЧЕНИЕ...",
-                                                )
-                                            } else {
-                                                (
-                                                    egui::Color32::from_rgb(248, 113, 113),
-                                                    "TELEGRAM ОТКЛЮЧЁН",
-                                                )
-                                            };
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (status_color, status_text) = if is_linked {
+                                                    (
+                                                        egui::Color32::from_rgb(74, 222, 128),
+                                                        "TELEGRAM ПОДКЛЮЧЁН",
+                                                    )
+                                                } else if is_pairing {
+                                                    (
+                                                        egui::Color32::from_rgb(250, 204, 21),
+                                                        "ПОДКЛЮЧЕНИЕ...",
+                                                    )
+                                                } else {
+                                                    (
+                                                        egui::Color32::from_rgb(248, 113, 113),
+                                                        "TELEGRAM ОТКЛЮЧЁН",
+                                                    )
+                                                };
 
-                                            ui.label(
-                                                egui::RichText::new(status_text)
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(status_color),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("●")
-                                                    .size(10.0)
-                                                    .color(status_color),
-                                            );
-                                        },
-                                    );
-                                });
+                                                ui.label(
+                                                    egui::RichText::new(status_text)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(status_color),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new("●")
+                                                        .size(10.0)
+                                                        .color(status_color),
+                                                );
+                                            },
+                                        );
+                                    });
 
-                                ui.add_space(12.0);
-
-                                let win_test_label = if win_toast_recent {
-                                    "Отправлено!"
-                                } else {
-                                    "Тест уведомлений Windows"
-                                };
-
-                                if !is_linked {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Нажми «Подключить Telegram» — откроется бот, нажми там «Запустить» (Start), и всё настроится само.",
-                                        )
-                                        .color(egui::Color32::from_rgb(185, 185, 185)),
-                                    );
                                     ui.add_space(10.0);
 
-                                    ui.horizontal(|ui| {
-                                        let btn_text = if is_pairing {
-                                            "Ожидание Telegram..."
-                                        } else {
-                                            "Подключить Telegram"
-                                        };
-                                        if ui
-                                            .add_enabled_ui(!is_pairing, |ui| {
-                                                ui.add_sized(
-                                                    [185.0, 32.0],
-                                                    primary_button(btn_text),
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            self.start_pairing();
-                                        }
+                                    let win_test_label = if win_toast_recent {
+                                        "Отправлено!"
+                                    } else {
+                                        "Тест уведомлений Windows"
+                                    };
 
-                                        ui.add_space(6.0);
-
-                                        if ui
-                                            .add_sized(
-                                                [200.0, 32.0],
-                                                secondary_button(win_test_label),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.send_windows_test();
-                                        }
-                                    });
-
-                                    if !pairing_status.is_empty() {
-                                        ui.add_space(6.0);
+                                    if !is_linked {
                                         ui.label(
-                                            egui::RichText::new(&pairing_status)
-                                                .size(12.0)
-                                                .color(egui::Color32::from_rgb(160, 160, 160)),
+                                            egui::RichText::new(
+                                                "Нажми «Подключить Telegram» — откроется бот, нажми там «Запустить» (Start), и всё настроится само.",
+                                            )
+                                            .color(egui::Color32::from_rgb(185, 185, 185)),
                                         );
-                                    }
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        let tg_test_label = if is_sending_test {
-                                            "Отправка..."
-                                        } else {
-                                            "Тест уведомлений Telegram"
-                                        };
-                                        if ui
-                                            .add_enabled_ui(!is_sending_test, |ui| {
-                                                ui.add_sized(
-                                                    [205.0, 32.0],
-                                                    primary_button(tg_test_label),
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            self.send_telegram_test();
-                                        }
+                                        ui.add_space(8.0);
 
-                                        ui.add_space(6.0);
-
-                                        if ui
-                                            .add_sized(
-                                                [200.0, 32.0],
-                                                secondary_button(win_test_label),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.send_windows_test();
-                                        }
-
-                                        ui.add_space(6.0);
-
-                                        if ui
-                                            .add_sized(
-                                                [165.0, 32.0],
-                                                danger_button("Отвязать Telegram"),
-                                            )
-                                            .clicked()
-                                        {
-                                            let (old_url, old_token) = {
-                                                let mut st = self.shared.lock().unwrap();
-                                                let u = st.config.server_url.clone();
-                                                let t = st.config.device_token.clone();
-                                                st.config.device_token.clear();
-                                                st.config.chat_id.clear();
-                                                let _ = save_config(&self.config_path, &st.config);
-                                                (u, t)
+                                        ui.horizontal(|ui| {
+                                            let btn_text = if is_pairing {
+                                                "Ожидание Telegram..."
+                                            } else {
+                                                "Подключить Telegram"
                                             };
-                                            append_log(
-                                                &self.log_path,
-                                                "Привязка Telegram сброшена пользователем.",
+                                            if ui
+                                                .add_enabled_ui(!is_pairing, |ui| {
+                                                    ui.add_sized(
+                                                        [185.0, 30.0],
+                                                        primary_button(btn_text),
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                self.start_pairing();
+                                            }
+
+                                            ui.add_space(6.0);
+
+                                            if ui
+                                                .add_sized(
+                                                    [200.0, 30.0],
+                                                    secondary_button(win_test_label),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.send_windows_test();
+                                            }
+                                        });
+
+                                        if !pairing_status.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(&pairing_status)
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(160, 160, 160)),
                                             );
-                                            let log_p = self.log_path.clone();
-                                            thread::spawn(move || {
-                                                send_unlink(&old_url, &old_token, &log_p);
-                                            });
                                         }
-                                    });
-                                }
-                            });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            let tg_test_label = if is_sending_test {
+                                                "Отправка..."
+                                            } else {
+                                                "Тест уведомлений Telegram"
+                                            };
+                                            if ui
+                                                .add_enabled_ui(!is_sending_test, |ui| {
+                                                    ui.add_sized(
+                                                        [205.0, 30.0],
+                                                        primary_button(tg_test_label),
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                self.send_telegram_test();
+                                            }
+
+                                            ui.add_space(6.0);
+
+                                            if ui
+                                                .add_sized(
+                                                    [200.0, 30.0],
+                                                    secondary_button(win_test_label),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.send_windows_test();
+                                            }
+
+                                            ui.add_space(6.0);
+
+                                            if ui
+                                                .add_sized(
+                                                    [165.0, 30.0],
+                                                    danger_button("Отвязать Telegram"),
+                                                )
+                                                .clicked()
+                                            {
+                                                let (old_url, old_token) = {
+                                                    let mut st = self.shared.lock().unwrap();
+                                                    let u = st.config.server_url.clone();
+                                                    let t = st.config.device_token.clone();
+                                                    st.config.device_token.clear();
+                                                    st.config.chat_id.clear();
+                                                    let _ =
+                                                        save_config(&self.config_path, &st.config);
+                                                    (u, t)
+                                                };
+                                                append_log(
+                                                    &self.log_path,
+                                                    "Привязка Telegram сброшена пользователем.",
+                                                );
+                                                let log_p = self.log_path.clone();
+                                                thread::spawn(move || {
+                                                    send_unlink(&old_url, &old_token, &log_p);
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                            })
                         });
+
+                    if self.auto_size_frames > 0 {
+                        let content_h = scroll_out.inner.response.rect.height();
+                        let desired_h = header_height + 32.0 + content_h + 6.0;
+                        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+                        let max_h = monitor_size
+                            .map(|s| (s.y - 80.0).max(500.0))
+                            .unwrap_or(880.0);
+                        let max_w = monitor_size
+                            .map(|s| (s.x - 60.0).max(700.0))
+                            .unwrap_or(1280.0);
+                        let current_rect = ctx.input(|i| i.screen_rect());
+                        let target_w = current_rect.width().max(760.0).min(max_w);
+                        let target_h = desired_h.clamp(480.0, max_h);
+                        if (current_rect.height() - target_h).abs() > 3.0
+                            || (current_rect.width() - target_w).abs() > 3.0
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                target_w, target_h,
+                            )));
+                        }
+                        self.auto_size_frames -= 1;
+                    }
                 }
 
                 Tab::Logs => {
@@ -1408,218 +1585,194 @@ impl eframe::App for LuceApp {
                                 }
                             });
                     });
+
+                    if self.auto_size_frames > 0 {
+                        self.auto_size_frames -= 1;
+                    }
                 }
 
                 Tab::Settings => {
-                    egui::ScrollArea::vertical()
+                    let scroll_out = egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            // 1. Основные параметры
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new("ОСНОВНЫЕ ПАРАМЕТРЫ")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(140, 140, 140)),
-                                );
-                                ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                // 1. Основные параметры
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("ОСНОВНЫЕ ПАРАМЕТРЫ")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(140, 140, 140)),
+                                    );
+                                    ui.add_space(8.0);
 
-                                egui::Grid::new("settings_grid")
-                                    .num_columns(2)
-                                    .spacing([20.0, 10.0])
-                                    .show(ui, |ui| {
-                                        ui.label("Имя компьютера:");
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.edit_device_name)
-                                                .desired_width(240.0),
-                                        );
-                                        ui.end_row();
-
-                                        ui.horizontal(|ui| {
-                                            ui.label("Проверка связи (мин):");
-                                            self.render_help_badge(
-                                                ui,
-                                                "help_settings_hb",
-                                                "Интервал проверки связи",
-                                                "Как часто программа отправляет на сервер сигнал «Я работаю». По умолчанию раз в 60 минут.",
+                                    egui::Grid::new("settings_grid")
+                                        .num_columns(2)
+                                        .spacing([20.0, 8.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Имя компьютера:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.edit_device_name,
+                                                )
+                                                .desired_width(310.0),
                                             );
-                                        });
-                                        number_input_with_arrows(
-                                            ui,
-                                            &mut self.edit_heartbeat_str,
-                                            1,
-                                            1440,
-                                            5,
-                                        );
-                                        ui.end_row();
+                                            ui.end_row();
 
-                                        ui.label("Поиск критических ошибок (сек):");
-                                        number_input_with_arrows(
-                                            ui,
-                                            &mut self.edit_sentinel_str,
-                                            15,
-                                            3600,
-                                            15,
+                                            ui.horizontal(|ui| {
+                                                ui.label("Сервер (Worker URL):");
+                                                self.render_help_badge(
+                                                    ui,
+                                                    "help_settings_server",
+                                                    "Адрес сервера Cloudflare Worker",
+                                                    "По умолчанию используется https://luce-core.a-galimov901.workers.dev.
+
+Если провайдер ограничивает доступ к workers.dev, сюда можно указать привязанный свой домен.",
+                                                );
+                                            });
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.edit_server_url,
+                                                )
+                                                .desired_width(310.0),
+                                            );
+                                            ui.end_row();
+
+                                            ui.horizontal(|ui| {
+                                                ui.label("Проверка связи (мин):");
+                                                self.render_help_badge(
+                                                    ui,
+                                                    "help_settings_hb",
+                                                    "Интервал проверки связи",
+                                                    "Как часто программа отправляет на сервер сигнал «Я работаю». По умолчанию раз в 60 минут.",
+                                                );
+                                            });
+                                            number_input_with_arrows(
+                                                ui,
+                                                &mut self.edit_heartbeat_str,
+                                                1,
+                                                1440,
+                                                5,
+                                            );
+                                            ui.end_row();
+
+                                            ui.label("Поиск критических ошибок (сек):");
+                                            number_input_with_arrows(
+                                                ui,
+                                                &mut self.edit_sentinel_str,
+                                                15,
+                                                3600,
+                                                15,
+                                            );
+                                            ui.end_row();
+                                        });
+
+                                    ui.add_space(10.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(
+                                            &mut self.edit_silent_mode,
+                                            "Тихий режим (без уведомлений о пропаже связи)",
                                         );
-                                        ui.end_row();
+                                        self.render_help_badge(
+                                            ui,
+                                            "help_silent_mode",
+                                            "Режим уведомлений о связи",
+                                            "• Включено — для домашнего ПК и ноутбуков (бот не беспокоит, когда компьютер выключен или спит).
+• Выключено — для серверов и ПК 24/7 (бот пришлёт уведомление, если компьютер пропал со связи).",
+                                        );
                                     });
 
-                                ui.add_space(12.0);
+                                    ui.add_space(6.0);
 
-                                ui.horizontal(|ui| {
+                                    let prev_autostart = self.autostart_enabled;
                                     ui.checkbox(
-                                        &mut self.edit_silent_mode,
-                                        "Тихий режим (без уведомлений о пропаже связи)",
+                                        &mut self.autostart_enabled,
+                                        "Запускать Luce Core вместе с Windows (тихо в трей)",
                                     );
-                                    self.render_help_badge(
-                                        ui,
-                                        "help_silent_mode",
-                                        "Режим уведомлений о связи",
-                                        "• Включено — для домашнего ПК и ноутбуков (бот не беспокоит, когда компьютер выключен или спит).\n• Выключено — для серверов и ПК 24/7 (бот пришлёт уведомление, если компьютер пропал со связи).",
-                                    );
-                                });
-
-                                ui.add_space(8.0);
-
-                                let prev_autostart = self.autostart_enabled;
-                                ui.checkbox(
-                                    &mut self.autostart_enabled,
-                                    "Запускать Luce Core вместе с Windows (тихо в трей)",
-                                );
-                                if self.autostart_enabled != prev_autostart {
-                                    match autostart::set_enabled(self.autostart_enabled) {
-                                        Ok(_) => {
-                                            let msg = if self.autostart_enabled {
-                                                "Автозапуск с Windows включён."
-                                            } else {
-                                                "Автозапуск с Windows выключен."
-                                            };
-                                            self.settings_notice = msg.to_string();
-                                            append_log(&self.log_path, msg);
-                                        }
-                                        Err(e) => {
-                                            self.autostart_enabled = prev_autostart;
-                                            self.settings_notice = e;
+                                    if self.autostart_enabled != prev_autostart {
+                                        match autostart::set_enabled(self.autostart_enabled) {
+                                            Ok(_) => {
+                                                let msg = if self.autostart_enabled {
+                                                    "Автозапуск с Windows включён."
+                                                } else {
+                                                    "Автозапуск с Windows выключен."
+                                                };
+                                                self.settings_notice = msg.to_string();
+                                                append_log(&self.log_path, msg);
+                                            }
+                                            Err(e) => {
+                                                self.autostart_enabled = prev_autostart;
+                                                self.settings_notice = e;
+                                            }
                                         }
                                     }
-                                }
-                            });
-
-                            ui.add_space(12.0);
-
-                            // 2. Проверка обновлений драйверов
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("ПРОВЕРКА ОБНОВЛЕНИЙ ДРАЙВЕРОВ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
-                                    self.render_help_badge(
-                                        ui,
-                                        "help_drivers",
-                                        "Как работает проверка драйверов?",
-                                        "Программа сама определяет установленные версии драйверов на этом ПК и сверяет их со свежими релизами.\n\nЕсли включена задержка 3 дня — уведомление придёт только после того, как драйвер продержится 3 суток без срочных хотфиксов.",
-                                    );
                                 });
 
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Обнаружено на ПК: {}",
-                                        self.detected_drivers_summary
-                                    ))
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(155, 155, 155)),
-                                );
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
 
-                                egui::Grid::new("drivers_checks_grid")
-                                    .num_columns(2)
-                                    .spacing([28.0, 6.0])
-                                    .show(ui, |ui| {
-                                        ui.checkbox(
-                                            &mut self.edit_track_nv_gpu,
-                                            "NVIDIA видеодрайвер",
-                                        );
-                                        ui.checkbox(
-                                            &mut self.edit_track_intel_chip,
-                                            "Intel чипсет драйвер",
-                                        );
-                                        ui.end_row();
-
-                                        ui.checkbox(
-                                            &mut self.edit_track_amd_gpu,
-                                            "AMD видеодрайвер",
-                                        );
-                                        ui.checkbox(
-                                            &mut self.edit_track_amd_chip,
-                                            "AMD чипсет драйвер",
-                                        );
-                                        ui.end_row();
-                                    });
-
-                                ui.add_space(8.0);
-                                ui.checkbox(
-                                    &mut self.edit_driver_delay_3d,
-                                    "Отложить на 3 дня после выхода (проверка на хотфиксы)",
-                                );
-
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Куда присылать:")
-                                            .color(egui::Color32::from_rgb(160, 160, 160)),
-                                    );
-                                    ui.checkbox(
-                                        &mut self.edit_driver_win,
-                                        "Уведомление Windows",
-                                    );
-                                    ui.checkbox(&mut self.edit_driver_tg, "Telegram бот");
-                                });
-                            });
-
-                            ui.add_space(12.0);
-
-                            // 3. Накопившаяся усталость Windows
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("НАКОПИВШАЯСЯ УСТАЛОСТЬ WINDOWS")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(140, 140, 140)),
-                                    );
-                                    self.render_help_badge(
-                                        ui,
-                                        "help_uptime",
-                                        "Зачем напоминать о перезагрузке?",
-                                        "В Windows кнопка «Завершение работы» уводит систему в быстрый сон, не очищая память и системный кэш.\n\nЕсли компьютер долго не перезагружали через «Перезагрузка», могут накапливаться мелкие глюки и тормоза.",
-                                    );
-                                });
-
-                                ui.add_space(8.0);
-                                ui.checkbox(
-                                    &mut self.edit_uptime_enabled,
-                                    "Напоминать о перезагрузке при долгой работе без рестарта",
-                                );
-
-                                if self.edit_uptime_enabled {
-                                    ui.add_space(8.0);
+                                // 2. Проверка обновлений драйверов
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.label("Напоминать, если без перезагрузки больше (дней):");
-                                        number_input_with_arrows(
+                                        ui.label(
+                                            egui::RichText::new("ПРОВЕРКА ОБНОВЛЕНИЙ ДРАЙВЕРОВ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
+                                        );
+                                        self.render_help_badge(
                                             ui,
-                                            &mut self.edit_uptime_days_str,
-                                            1,
-                                            60,
-                                            1,
+                                            "help_drivers",
+                                            "Как работает проверка драйверов?",
+                                            "Программа сама определяет установленные версии драйверов на этом ПК и сверяет их со свежими релизами.
+
+Если включена задержка 3 дня — уведомление придёт только после того, как драйвер продержится 3 суток без срочных хотфиксов.",
                                         );
                                     });
+
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Обнаружено на ПК: {}",
+                                            self.detected_drivers_summary
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(155, 155, 155)),
+                                    );
+                                    ui.add_space(8.0);
+
+                                    egui::Grid::new("drivers_checks_grid")
+                                        .num_columns(2)
+                                        .spacing([28.0, 6.0])
+                                        .show(ui, |ui| {
+                                            ui.checkbox(
+                                                &mut self.edit_track_nv_gpu,
+                                                "NVIDIA видеодрайвер",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.edit_track_intel_chip,
+                                                "Intel чипсет драйвер",
+                                            );
+                                            ui.end_row();
+
+                                            ui.checkbox(
+                                                &mut self.edit_track_amd_gpu,
+                                                "AMD видеодрайвер",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.edit_track_amd_chip,
+                                                "AMD чипсет драйвер",
+                                            );
+                                            ui.end_row();
+                                        });
+
+                                    ui.add_space(8.0);
+                                    ui.checkbox(
+                                        &mut self.edit_driver_delay_3d,
+                                        "Отложить на 3 дня после выхода (проверка на хотфиксы)",
+                                    );
 
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
@@ -1628,194 +1781,307 @@ impl eframe::App for LuceApp {
                                                 .color(egui::Color32::from_rgb(160, 160, 160)),
                                         );
                                         ui.checkbox(
-                                            &mut self.edit_uptime_win,
+                                            &mut self.edit_driver_win,
                                             "Уведомление Windows",
                                         );
-                                        ui.checkbox(&mut self.edit_uptime_tg, "Telegram бот");
+                                        ui.checkbox(&mut self.edit_driver_tg, "Telegram бот");
                                     });
-                                }
-                            });
+                                });
 
-                            ui.add_space(12.0);
+                                ui.add_space(10.0);
 
-                            // 4. Блок AOMEI Backupper (без удаления)
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new("КОНТРОЛЬ БЭКАПОВ (AOMEI BACKUPPER)")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(140, 140, 140)),
-                                );
-                                ui.add_space(8.0);
+                                // 3. Накопившаяся усталость Windows
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("НАКОПИВШАЯСЯ УСТАЛОСТЬ WINDOWS")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 140, 140)),
+                                        );
+                                        self.render_help_badge(
+                                            ui,
+                                            "help_uptime",
+                                            "Зачем напоминать о перезагрузке?",
+                                            "В Windows кнопка «Завершение работы» уводит систему в быстрый сон, не очищая память и системный кэш.
 
-                                ui.checkbox(
-                                    &mut self.edit_aomei_enabled,
-                                    "Следить за папкой резервных копий AOMEI (.adi / .afi)",
-                                );
+Если компьютер долго не перезагружали через «Перезагрузка», могут накапливаться мелкие глюки и тормоза.",
+                                        );
+                                    });
 
-                                if self.edit_aomei_enabled {
                                     ui.add_space(8.0);
-                                    egui::Grid::new("aomei_grid")
-                                        .num_columns(2)
-                                        .spacing([20.0, 10.0])
-                                        .show(ui, |ui| {
-                                            ui.label("Папка с бэкапами:");
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.edit_aomei_dir,
-                                                    )
-                                                    .hint_text("Не выбрана")
-                                                    .desired_width(210.0),
-                                                );
-                                                if ui
-                                                    .add_sized(
-                                                        [110.0, 24.0],
-                                                        egui::Button::new("Выбрать папку..."),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if let Some(folder) =
-                                                        rfd::FileDialog::new().pick_folder()
-                                                    {
-                                                        self.edit_aomei_dir =
-                                                            folder.to_string_lossy().to_string();
-                                                    }
-                                                }
-                                            });
-                                            ui.end_row();
+                                    ui.checkbox(
+                                        &mut self.edit_uptime_enabled,
+                                        "Напоминать о перезагрузке при долгой работе без рестарта",
+                                    );
 
-                                            ui.label("Напоминать, если нет копии (дней):");
+                                    if self.edit_uptime_enabled {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                "Напоминать, если без перезагрузки больше (дней):",
+                                            );
                                             number_input_with_arrows(
                                                 ui,
-                                                &mut self.edit_aomei_days_str,
+                                                &mut self.edit_uptime_days_str,
                                                 1,
-                                                90,
+                                                60,
                                                 1,
                                             );
-                                            ui.end_row();
                                         });
-                                }
-                            });
 
-                            ui.add_space(12.0);
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Куда присылать:")
+                                                    .color(egui::Color32::from_rgb(160, 160, 160)),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.edit_uptime_win,
+                                                "Уведомление Windows",
+                                            );
+                                            ui.checkbox(&mut self.edit_uptime_tg, "Telegram бот");
+                                        });
+                                    }
+                                });
 
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_sized([170.0, 32.0], primary_button("Сохранить настройки"))
-                                    .clicked()
-                                {
-                                    let clean_name = self.edit_device_name.trim().to_string();
-                                    let hb_val = self
-                                        .edit_heartbeat_str
-                                        .parse::<u64>()
-                                        .unwrap_or(60)
-                                        .clamp(1, 1440);
-                                    let sent_val = self
-                                        .edit_sentinel_str
-                                        .parse::<u64>()
-                                        .unwrap_or(60)
-                                        .clamp(15, 3600);
-                                    let days_val = self
-                                        .edit_aomei_days_str
-                                        .parse::<u64>()
-                                        .unwrap_or(7)
-                                        .clamp(1, 90);
-                                    let uptime_days_val = self
-                                        .edit_uptime_days_str
-                                        .parse::<u64>()
-                                        .unwrap_or(10)
-                                        .clamp(1, 60);
+                                ui.add_space(10.0);
 
-                                    self.edit_heartbeat_str = hb_val.to_string();
-                                    self.edit_sentinel_str = sent_val.to_string();
-                                    self.edit_aomei_days_str = days_val.to_string();
-                                    self.edit_uptime_days_str = uptime_days_val.to_string();
+                                // 4. Блок AOMEI Backupper
+                                card_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("КОНТРОЛЬ БЭКАПОВ (AOMEI BACKUPPER)")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(140, 140, 140)),
+                                    );
+                                    ui.add_space(8.0);
 
-                                    if !clean_name.is_empty() {
-                                        let cfg_to_sync = {
-                                            let mut st = self.shared.lock().unwrap();
-                                            st.config.device_name = clean_name;
-                                            st.config.heartbeat_interval_minutes = hb_val;
-                                            st.config.sentinel_check_seconds = sent_val;
-                                            st.config.offline_alerts_enabled =
-                                                !self.edit_silent_mode;
+                                    ui.checkbox(
+                                        &mut self.edit_aomei_enabled,
+                                        "Следить за папкой резервных копий AOMEI (.adi / .afi)",
+                                    );
 
-                                            st.config.uptime_alert_enabled =
-                                                self.edit_uptime_enabled;
-                                            st.config.uptime_max_days = uptime_days_val;
-                                            st.config.uptime_notify_windows = self.edit_uptime_win;
-                                            st.config.uptime_notify_telegram = self.edit_uptime_tg;
-
-                                            st.config.track_nvidia_gpu = self.edit_track_nv_gpu;
-                                            st.config.track_amd_gpu = self.edit_track_amd_gpu;
-                                            st.config.track_intel_chipset =
-                                                self.edit_track_intel_chip;
-                                            st.config.track_amd_chipset = self.edit_track_amd_chip;
-                                            st.config.driver_delay_3_days =
-                                                self.edit_driver_delay_3d;
-                                            st.config.driver_notify_windows = self.edit_driver_win;
-                                            st.config.driver_notify_telegram = self.edit_driver_tg;
-
-                                            st.config.aomei_enabled = self.edit_aomei_enabled;
-                                            st.config.aomei_backup_dir =
-                                                self.edit_aomei_dir.trim().to_string();
-                                            st.config.aomei_max_age_days = days_val;
-
-                                            match save_config(&self.config_path, &st.config) {
-                                                Ok(_) => {
-                                                    let instant_aomei =
-                                                        inspect_aomei_status(&st.config);
-                                                    self.status.aomei_status = instant_aomei;
-                                                    save_status(&self.status_path, &self.status);
-
-                                                    self.settings_notice =
-                                                        "Настройки сохранены".to_string();
-                                                    append_log(
-                                                        &self.log_path,
-                                                        "Настройки обновлены через интерфейс.",
+                                    if self.edit_aomei_enabled {
+                                        ui.add_space(8.0);
+                                        egui::Grid::new("aomei_grid")
+                                            .num_columns(2)
+                                            .spacing([20.0, 10.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Папка с бэкапами:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.edit_aomei_dir,
+                                                        )
+                                                        .hint_text("Не выбрана")
+                                                        .desired_width(240.0),
                                                     );
-                                                    Some(st.config.clone())
-                                                }
-                                                Err(e) => {
-                                                    self.settings_notice =
-                                                        format!("Ошибка сохранения: {}", e);
-                                                    None
-                                                }
+                                                    if ui
+                                                        .add_sized(
+                                                            [120.0, 24.0],
+                                                            egui::Button::new("Выбрать папку..."),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(folder) =
+                                                            rfd::FileDialog::new().pick_folder()
+                                                        {
+                                                            self.edit_aomei_dir = folder
+                                                                .to_string_lossy()
+                                                                .to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("Напоминать, если нет копии (дней):");
+                                                number_input_with_arrows(
+                                                    ui,
+                                                    &mut self.edit_aomei_days_str,
+                                                    1,
+                                                    90,
+                                                    1,
+                                                );
+                                                ui.end_row();
+                                            });
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_sized(
+                                            [170.0, 32.0],
+                                            primary_button("Сохранить настройки"),
+                                        )
+                                        .clicked()
+                                    {
+                                        let clean_name = self.edit_device_name.trim().to_string();
+                                        let clean_server = {
+                                            let trimmed =
+                                                self.edit_server_url.trim().trim_end_matches('/');
+                                            if trimmed.is_empty() {
+                                                "https://luce-core.a-galimov901.workers.dev"
+                                                    .to_string()
+                                            } else {
+                                                trimmed.to_string()
                                             }
                                         };
+                                        self.edit_server_url = clean_server.clone();
 
-                                        if let Some(cfg_sync) = cfg_to_sync {
-                                            let log_p = self.log_path.clone();
-                                            let status_p = self.status_path.clone();
-                                            let app_d = self.app_dir.clone();
-                                            thread::spawn(move || {
-                                                if !cfg_sync.device_token.trim().is_empty() {
-                                                    send_heartbeat(&cfg_sync, &log_p);
+                                        let hb_val = self
+                                            .edit_heartbeat_str
+                                            .parse::<u64>()
+                                            .unwrap_or(60)
+                                            .clamp(1, 1440);
+                                        let sent_val = self
+                                            .edit_sentinel_str
+                                            .parse::<u64>()
+                                            .unwrap_or(60)
+                                            .clamp(15, 3600);
+                                        let days_val = self
+                                            .edit_aomei_days_str
+                                            .parse::<u64>()
+                                            .unwrap_or(7)
+                                            .clamp(1, 90);
+                                        let uptime_days_val = self
+                                            .edit_uptime_days_str
+                                            .parse::<u64>()
+                                            .unwrap_or(10)
+                                            .clamp(1, 60);
+
+                                        self.edit_heartbeat_str = hb_val.to_string();
+                                        self.edit_sentinel_str = sent_val.to_string();
+                                        self.edit_aomei_days_str = days_val.to_string();
+                                        self.edit_uptime_days_str = uptime_days_val.to_string();
+
+                                        if !clean_name.is_empty() {
+                                            let cfg_to_sync = {
+                                                let mut st = self.shared.lock().unwrap();
+                                                st.config.device_name = clean_name;
+                                                st.config.server_url = clean_server;
+                                                st.config.heartbeat_interval_minutes = hb_val;
+                                                st.config.sentinel_check_seconds = sent_val;
+                                                st.config.offline_alerts_enabled =
+                                                    !self.edit_silent_mode;
+
+                                                st.config.uptime_alert_enabled =
+                                                    self.edit_uptime_enabled;
+                                                st.config.uptime_max_days = uptime_days_val;
+                                                st.config.uptime_notify_windows =
+                                                    self.edit_uptime_win;
+                                                st.config.uptime_notify_telegram =
+                                                    self.edit_uptime_tg;
+
+                                                st.config.track_nvidia_gpu = self.edit_track_nv_gpu;
+                                                st.config.track_amd_gpu = self.edit_track_amd_gpu;
+                                                st.config.track_intel_chipset =
+                                                    self.edit_track_intel_chip;
+                                                st.config.track_amd_chipset =
+                                                    self.edit_track_amd_chip;
+                                                st.config.driver_delay_3_days =
+                                                    self.edit_driver_delay_3d;
+                                                st.config.driver_notify_windows =
+                                                    self.edit_driver_win;
+                                                st.config.driver_notify_telegram =
+                                                    self.edit_driver_tg;
+
+                                                st.config.aomei_enabled = self.edit_aomei_enabled;
+                                                st.config.aomei_backup_dir =
+                                                    self.edit_aomei_dir.trim().to_string();
+                                                st.config.aomei_max_age_days = days_val;
+
+                                                match save_config(&self.config_path, &st.config) {
+                                                    Ok(_) => {
+                                                        let instant_aomei =
+                                                            inspect_aomei_status(&st.config);
+                                                        self.status.aomei_status = instant_aomei;
+                                                        save_status(
+                                                            &self.status_path,
+                                                            &self.status,
+                                                        );
+
+                                                        self.settings_notice =
+                                                            "Настройки сохранены".to_string();
+                                                        append_log(
+                                                            &self.log_path,
+                                                            "Настройки обновлены через интерфейс.",
+                                                        );
+                                                        Some(st.config.clone())
+                                                    }
+                                                    Err(e) => {
+                                                        self.settings_notice =
+                                                            format!("Ошибка сохранения: {}", e);
+                                                        None
+                                                    }
                                                 }
-                                                let mut st_disk = load_status(&status_p);
-                                                check_driver_updates(
-                                                    &cfg_sync,
-                                                    &app_d,
-                                                    &mut st_disk,
-                                                    &log_p,
-                                                );
-                                                save_status(&status_p, &st_disk);
-                                            });
+                                            };
+
+                                            if let Some(cfg_sync) = cfg_to_sync {
+                                                let log_p = self.log_path.clone();
+                                                let status_p = self.status_path.clone();
+                                                let app_d = self.app_dir.clone();
+                                                thread::spawn(move || {
+                                                    let mut st_disk = load_status(&status_p);
+                                                    if !cfg_sync.device_token.trim().is_empty() {
+                                                        let ok =
+                                                            send_heartbeat(&cfg_sync, &log_p);
+                                                        st_disk.last_heartbeat = Some(
+                                                            Local::now()
+                                                                .format("%d.%m.%Y %H:%M")
+                                                                .to_string(),
+                                                        );
+                                                        st_disk.last_heartbeat_ok = Some(ok);
+                                                    }
+                                                    check_driver_updates(
+                                                        &cfg_sync,
+                                                        &app_d,
+                                                        &mut st_disk,
+                                                        &log_p,
+                                                    );
+                                                    save_status(&status_p, &st_disk);
+                                                });
+                                            }
                                         }
                                     }
-                                }
 
-                                if !self.settings_notice.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&self.settings_notice)
-                                            .size(12.0)
-                                            .color(egui::Color32::from_rgb(74, 222, 128)),
-                                    );
-                                }
-                            });
+                                    if !self.settings_notice.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&self.settings_notice)
+                                                .size(12.0)
+                                                .color(egui::Color32::from_rgb(74, 222, 128)),
+                                        );
+                                    }
+                                });
+                            })
                         });
+
+                    if self.auto_size_frames > 0 {
+                        let content_h = scroll_out.inner.response.rect.height();
+                        let desired_h = header_height + 32.0 + content_h + 6.0;
+                        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+                        let max_h = monitor_size
+                            .map(|s| (s.y - 80.0).max(500.0))
+                            .unwrap_or(880.0);
+                        let max_w = monitor_size
+                            .map(|s| (s.x - 60.0).max(700.0))
+                            .unwrap_or(1280.0);
+                        let current_rect = ctx.input(|i| i.screen_rect());
+                        let target_w = current_rect.width().max(760.0).min(max_w);
+                        let target_h = desired_h.clamp(480.0, max_h);
+                        if (current_rect.height() - target_h).abs() > 3.0
+                            || (current_rect.width() - target_w).abs() > 3.0
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                target_w, target_h,
+                            )));
+                        }
+                        self.auto_size_frames -= 1;
+                    }
                 }
             });
 
@@ -1932,7 +2198,7 @@ impl eframe::App for LuceApp {
                         .rounding(egui::Rounding::same(8.0))
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
-                            ui.set_max_width(330.0);
+                            ui.set_max_width(350.0);
                             ui.label(
                                 egui::RichText::new(title)
                                     .size(12.5)
@@ -2050,8 +2316,8 @@ pub fn run_ui() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([680.0, 620.0])
-            .with_min_inner_size([620.0, 520.0])
+            .with_inner_size([760.0, 680.0])
+            .with_min_inner_size([680.0, 460.0])
             .with_title("Luce Core")
             .with_icon(window_icon),
         ..Default::default()

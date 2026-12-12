@@ -1,5 +1,5 @@
 use crate::config::{append_log, Config, RuntimeStatus};
-use crate::network::send_notify;
+use crate::network::{format_network_error, get_retry, send_notify};
 use crate::toast::send_windows_toast;
 use chrono::{Local, Utc};
 use serde::Deserialize;
@@ -274,8 +274,8 @@ pub fn check_driver_updates(
     let detected = detect_installed_drivers();
     let summary = format_detected_summary(&detected);
 
-    let url = format!("{}/drivers", cfg.server_url.trim_end_matches('/'));
-    let remote: RemoteDriversResponse = match ureq::get(&url).call() {
+    let url = format!("{}/drivers", cfg.server_url.trim().trim_end_matches('/'));
+    let remote: RemoteDriversResponse = match get_retry(&url, 3) {
         Ok(resp) => match resp.into_json() {
             Ok(data) => data,
             Err(e) => {
@@ -285,7 +285,7 @@ pub fn check_driver_updates(
             }
         },
         Err(e) => {
-            append_log(log_path, &format!("Драйверы: нет связи с сервером: {}", e));
+            append_log(log_path, &format!("Драйверы: нет связи с сервером: {}", format_network_error(&e)));
             status.driver_status = format!("{} (нет связи с сервером)", summary);
             return false;
         }

@@ -2,6 +2,7 @@ use crate::config::{append_log, Config};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread;
 use std::time::Duration;
 
 #[derive(Deserialize, Debug)]
@@ -17,6 +18,97 @@ pub struct PairStatusResponse {
     pub device_token: Option<String>,
 }
 
+pub fn build_http_agent(connect_secs: u64, io_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(io_secs))
+        .timeout_write(Duration::from_secs(io_secs))
+        .user_agent("LuceCore/1.0.2 (Windows NT 10.0; Win64; x64)")
+        .build()
+}
+
+pub fn post_json_retry(
+    url: &str,
+    device_token: Option<&str>,
+    payload: ureq::serde_json::Value,
+    attempts: usize,
+) -> Result<ureq::Response, ureq::Error> {
+    let total_attempts = attempts.max(1);
+    for attempt in 1..=total_attempts {
+        let agent = build_http_agent(12, 15);
+        let mut req = agent.post(url);
+        if let Some(token) = device_token {
+            req = req.set("X-Device-Token", token);
+        }
+
+        match req.send_json(payload.clone()) {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(code, resp)) => {
+                return Err(ureq::Error::Status(code, resp));
+            }
+            Err(err) => {
+                if attempt >= total_attempts {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_millis(1200 * attempt as u64));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub fn get_retry(url: &str, attempts: usize) -> Result<ureq::Response, ureq::Error> {
+    let total_attempts = attempts.max(1);
+    for attempt in 1..=total_attempts {
+        let agent = build_http_agent(12, 15);
+        match agent.get(url).call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(code, resp)) => {
+                return Err(ureq::Error::Status(code, resp));
+            }
+            Err(err) => {
+                if attempt >= total_attempts {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_millis(1200 * attempt as u64));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub fn format_network_error(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            if *code == 404 {
+                format!(
+                    "HTTP 404 ({}) — маршрут не найден. Проверь URL сервера или перепривяжи Telegram.",
+                    resp.status_text()
+                )
+            } else if *code == 401 || *code == 403 {
+                format!(
+                    "HTTP {} ({}) — токен устройства отклонён. Нажми «Отвязать Telegram» и подключи заново.",
+                    code,
+                    resp.status_text()
+                )
+            } else {
+                format!("HTTP {} ({})", code, resp.status_text())
+            }
+        }
+        ureq::Error::Transport(t) => {
+            let raw = t.to_string();
+            if raw.contains("10060") || raw.to_lowercase().contains("tls connection init failed") {
+                format!(
+                    "{} — таймаут TLS-соединения (если провайдер ограничивает workers.dev, укажи свой домен Worker в Настройках или включи VPN)",
+                    raw
+                )
+            } else {
+                raw
+            }
+        }
+    }
+}
+
 pub fn open_url(url: &str) {
     let _ = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -28,13 +120,10 @@ pub fn send_notify(cfg: &Config, log_path: &PathBuf, text: &str) -> bool {
         return false;
     }
 
-    let url = format!("{}/notify", cfg.server_url.trim_end_matches('/'));
+    let url = format!("{}/notify", cfg.server_url.trim().trim_end_matches('/'));
     let payload = ureq::json!({ "message": text });
 
-    match ureq::post(&url)
-        .set("X-Device-Token", &cfg.device_token)
-        .send_json(payload)
-    {
+    match post_json_retry(&url, Some(&cfg.device_token), payload, 3) {
         Ok(resp) => {
             append_log(
                 log_path,
@@ -43,7 +132,10 @@ pub fn send_notify(cfg: &Config, log_path: &PathBuf, text: &str) -> bool {
             true
         }
         Err(e) => {
-            append_log(log_path, &format!("Ошибка отправки уведомления: {}", e));
+            append_log(
+                log_path,
+                &format!("Ошибка отправки уведомления: {}", format_network_error(&e)),
+            );
             false
         }
     }
@@ -54,15 +146,12 @@ pub fn send_heartbeat(cfg: &Config, log_path: &PathBuf) -> bool {
         return false;
     }
 
-    let url = format!("{}/heartbeat", cfg.server_url.trim_end_matches('/'));
+    let url = format!("{}/heartbeat", cfg.server_url.trim().trim_end_matches('/'));
     let payload = ureq::json!({
         "offline_alerts": cfg.offline_alerts_enabled
     });
 
-    match ureq::post(&url)
-        .set("X-Device-Token", &cfg.device_token)
-        .send_json(payload)
-    {
+    match post_json_retry(&url, Some(&cfg.device_token), payload, 3) {
         Ok(resp) => {
             append_log(
                 log_path,
@@ -71,7 +160,10 @@ pub fn send_heartbeat(cfg: &Config, log_path: &PathBuf) -> bool {
             true
         }
         Err(e) => {
-            append_log(log_path, &format!("Ошибка проверки связи: {}", e));
+            append_log(
+                log_path,
+                &format!("Ошибка проверки связи: {}", format_network_error(&e)),
+            );
             false
         }
     }
@@ -82,10 +174,8 @@ pub fn send_shutdown(cfg: &Config, log_path: &PathBuf) {
         return;
     }
 
-    let url = format!("{}/shutdown", cfg.server_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .build();
+    let url = format!("{}/shutdown", cfg.server_url.trim().trim_end_matches('/'));
+    let agent = build_http_agent(2, 2);
 
     let _ = agent
         .post(&url)
@@ -100,12 +190,15 @@ pub fn send_unlink(server_url: &str, device_token: &str, log_path: &PathBuf) {
         return;
     }
 
-    let url = format!("{}/unlink", server_url.trim_end_matches('/'));
-    match ureq::post(&url)
-        .set("X-Device-Token", device_token)
-        .send_json(ureq::json!({}))
-    {
+    let url = format!("{}/unlink", server_url.trim().trim_end_matches('/'));
+    match post_json_retry(&url, Some(device_token), ureq::json!({}), 2) {
         Ok(_) => append_log(log_path, "Устройство удалено с сервера Cloudflare."),
-        Err(e) => append_log(log_path, &format!("Не удалось удалить устройство с сервера: {}", e)),
+        Err(e) => append_log(
+            log_path,
+            &format!(
+                "Не удалось удалить устройство с сервера: {}",
+                format_network_error(&e)
+            ),
+        ),
     }
 }
