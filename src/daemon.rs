@@ -3,7 +3,7 @@ use crate::config::{
     append_log, edit_status, get_app_dir, load_or_create_config, load_status, RuntimeStatus,
 };
 use crate::drivers::check_driver_updates;
-use crate::icon::{ensure_icon_png, generate_luce_icon_rgba};
+use crate::icon::{ensure_icon_png, tray_icon};
 use crate::network::{send_heartbeat, send_shutdown};
 use crate::sentinel::{check_windows_events, SentinelState};
 use crate::smart::check_smart_disks;
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -178,7 +178,7 @@ pub fn run_daemon(open_ui_on_start: bool) {
     let _ = tray_menu.append(&open_item);
     let _ = tray_menu.append(&quit_item);
 
-    let icon = Icon::from_rgba(generate_luce_icon_rgba(), 32, 32).expect("tray icon");
+    let icon = tray_icon();
     let _tray = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("Luce Core")

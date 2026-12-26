@@ -5,7 +5,6 @@ use crate::config::{
     append_log, edit_status, get_app_dir, load_or_create_config, load_status, read_recent_logs,
     request_refresh, save_config, Config, DiskInfo, RuntimeStatus,
 };
-use crate::icon::generate_luce_icon_rgba;
 use crate::network::{
     format_network_error, get_retry, open_url, post_json_retry, send_notify, send_unlink,
     PairStartResponse, PairStatusResponse,
@@ -2318,18 +2317,12 @@ pub fn run_ui() -> eframe::Result<()> {
             return Ok(());
         }
     };
-    let window_icon = egui::IconData {
-        rgba: generate_luce_icon_rgba(),
-        width: 32,
-        height: 32,
-    };
-
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 620.0])
             .with_min_inner_size([760.0, 500.0])
             .with_title("Luce Core")
-            .with_icon(window_icon),
+            .with_icon(crate::icon::window_icon()),
         ..Default::default()
     };
 

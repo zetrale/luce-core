@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <title>Luce Core</title>
+  <rect width="64" height="64" rx="15" fill="#65F2BA"/>
+  <path fill="#0B1919" d="M21 12H35L27 39H37L33 52H9Z M43 39H56L52 52H39Z"/>
+</svg>

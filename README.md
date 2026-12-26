@@ -1,8 +1,8 @@
-# Luce Core
+# <img src="assets/luce.png" width="36" height="36" alt="" align="center"> Luce Core
 
 Лёгкая портативная утилита для Windows, которая тихо следит за стабильностью системы, здоровьем дисков, драйверами и резервными копиями, отправляя уведомления в Telegram и всплывающие окна Windows.
 
-<img width="758" height="711" alt="image" src="https://github.com/user-attachments/assets/b41070a9-eca0-410b-adf7-02605075fba3" />
+![Главная страница Luce Core](assets/preview.png)
 
 ## Ключевые особенности
 
