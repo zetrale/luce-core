@@ -30,15 +30,7 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
 
         let mut cmd = Command::new("reg.exe");
         cmd.args([
-            "add",
-            RUN_KEY,
-            "/v",
-            VALUE_NAME,
-            "/t",
-            "REG_SZ",
-            "/d",
-            &reg_value,
-            "/f",
+            "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &reg_value, "/f",
         ]);
 
         #[cfg(windows)]
@@ -89,8 +81,8 @@ pub fn sync_path_if_enabled() -> Option<String> {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
                 let trimmed = line.trim();
-                if trimmed.starts_with(VALUE_NAME) {
-                    let rest = trimmed[VALUE_NAME.len()..].trim_start();
+                if let Some(rest) = trimmed.strip_prefix(VALUE_NAME) {
+                    let rest = rest.trim_start();
                     if let Some(after_type) = rest.strip_prefix("REG_SZ") {
                         let current_val = after_type.trim();
                         if current_val.eq_ignore_ascii_case(&expected_value) {

@@ -1,68 +1,85 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Генерирует иконку 32x32 RGBA (Вариант №3: «Ядро в разрезе»).
+/// Сглаживание выполнено через 4x4 суперсэмплинг для идеально ровных краёв в трее.
 pub fn generate_luce_icon_rgba() -> Vec<u8> {
     let size = 32usize;
+    let ss = 4usize; // 4x4 supersampling
     let mut rgba = vec![0u8; size * size * 4];
 
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let is_border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-            if is_border {
-                rgba[idx] = 65;
-                rgba[idx + 1] = 65;
-                rgba[idx + 2] = 65;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 12;
-                rgba[idx + 1] = 12;
-                rgba[idx + 2] = 12;
-                rgba[idx + 3] = 255;
+    let cx = size as f32 * 0.5;
+    let cy = size as f32 * 0.5;
+    let tile_r = size as f32 * 0.22;
+    let r_outer = size as f32 * 0.40;
+    let r_mid = size as f32 * 0.28;
+    let r_core = size as f32 * 0.15;
+
+    let sample_color = |x: f32, y: f32| -> [f32; 4] {
+        let dx = (x - cx).abs() - (cx - tile_r);
+        let dy = (y - cy).abs() - (cy - tile_r);
+        let outside =
+            (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - tile_r;
+        if outside > 0.0 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+
+        let rx = x - cx;
+        let ry = y - cy;
+        let dist = (rx * rx + ry * ry).sqrt();
+
+        // Inner crimson core (#E11D48)
+        if dist <= r_core {
+            return [225.0, 29.0, 72.0, 255.0];
+        }
+
+        // Upper-right quarter cutaway: rx > 0 && ry < 0
+        let in_cutaway = rx > 0.0 && ry < 0.0;
+        if !in_cutaway {
+            // Middle off-white ring (#E5E7EB)
+            if dist <= r_mid {
+                return [229.0, 231.0, 235.0, 255.0];
+            }
+            // Outer slate-gray ring (#52525B)
+            if dist <= r_outer {
+                return [82.0, 82.0, 91.0, 255.0];
             }
         }
-    }
 
-    let pts: &[(i32, i32)] = &[
-        (3, 16),
-        (9, 16),
-        (11, 11),
-        (14, 22),
-        (17, 7),
-        (20, 25),
-        (23, 16),
-        (28, 16),
-    ];
-
-    let mut draw_pixel = |px: i32, py: i32| {
-        for dy in -1..=0 {
-            for dx in -1..=0 {
-                let nx = px + dx;
-                let ny = py + dy;
-                if nx >= 1 && nx < (size as i32 - 1) && ny >= 1 && ny < (size as i32 - 1) {
-                    let idx = ((ny as usize) * size + (nx as usize)) * 4;
-                    rgba[idx] = 245;
-                    rgba[idx + 1] = 245;
-                    rgba[idx + 2] = 245;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
+        // Background matte near-black tile (#0D0D0F)
+        [13.0, 13.0, 15.0, 255.0]
     };
 
-    for i in 0..pts.len() - 1 {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[i + 1];
-        let steps = (x1 - x0).abs().max((y1 - y0).abs()) * 2;
-        if steps == 0 {
-            draw_pixel(x0, y0);
-            continue;
-        }
-        for s in 0..=steps {
-            let t = s as f32 / steps as f32;
-            let px = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
-            let py = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
-            draw_pixel(px, py);
+    let inv_ss2 = 1.0 / ((ss * ss) as f32);
+    for y in 0..size {
+        for x in 0..size {
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut a_acc = 0.0f32;
+
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let fx = x as f32 + (sx as f32 + 0.5) / ss as f32;
+                    let fy = y as f32 + (sy as f32 + 0.5) / ss as f32;
+                    let c = sample_color(fx, fy);
+                    let w = c[3] / 255.0;
+                    r_acc += c[0] * w;
+                    g_acc += c[1] * w;
+                    b_acc += c[2] * w;
+                    a_acc += c[3];
+                }
+            }
+
+            let a = a_acc * inv_ss2;
+            let idx = (y * size + x) * 4;
+            if a > 0.0 {
+                let norm = 255.0 / a_acc;
+                rgba[idx] = (r_acc * norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 1] = (g_acc * norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 2] = (b_acc * norm).clamp(0.0, 255.0).round() as u8;
+                rgba[idx + 3] = a.clamp(0.0, 255.0).round() as u8;
+            }
         }
     }
 
@@ -106,17 +123,13 @@ fn png_chunk(tag: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
 
 pub fn ensure_icon_png(app_dir: &Path) -> PathBuf {
     let png_path = app_dir.join("icon.png");
-    if png_path.exists() {
-        return png_path;
-    }
-
     let width = 32u32;
     let height = 32u32;
     let rgba = generate_luce_icon_rgba();
 
     let mut raw = Vec::with_capacity((height * (1 + width * 4)) as usize);
     for y in 0..height as usize {
-        raw.push(0); // PNG filter: None
+        raw.push(0);
         let start = y * (width as usize) * 4;
         raw.extend_from_slice(&rgba[start..start + (width as usize) * 4]);
     }
@@ -126,7 +139,7 @@ pub fn ensure_icon_png(app_dir: &Path) -> PathBuf {
     let mut zlib = Vec::with_capacity(raw.len() + 11);
     zlib.push(0x78);
     zlib.push(0x01);
-    zlib.push(0x01); // BFINAL=1, BTYPE=00 (uncompressed)
+    zlib.push(0x01);
     zlib.extend_from_slice(&len.to_le_bytes());
     zlib.extend_from_slice(&nlen.to_le_bytes());
     zlib.extend_from_slice(&raw);
@@ -145,4 +158,14 @@ pub fn ensure_icon_png(app_dir: &Path) -> PathBuf {
 
     let _ = fs::write(&png_path, png);
     png_path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_has_correct_dimensions() {
+        assert_eq!(generate_luce_icon_rgba().len(), 32 * 32 * 4);
+    }
 }

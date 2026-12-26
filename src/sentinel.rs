@@ -2,7 +2,7 @@ use crate::config::{append_log, Config};
 use crate::network::send_notify;
 use chrono::Local;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,9 @@ fn decode_utf16le(bytes: &[u8]) -> String {
         bytes
     };
     let u16s: Vec<u16> = slice
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();
     String::from_utf16_lossy(&u16s)
@@ -113,7 +115,7 @@ fn decode_utf16le(bytes: &[u8]) -> String {
 
 fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
     let query = format!(
-        "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= {}]]]",
+        "*[System[(Level=1 or Level=2 or (Level=3 and (EventID=4101 or EventID=51 or EventID=129 or EventID=153))) and TimeCreated[timediff(@SystemTime) <= {}]]]",
         window_ms
     );
 
@@ -124,7 +126,7 @@ fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
         &format!("/q:{}", query),
         "/f:renderedxml",
         "/uni:true",
-        "/c:15",
+        "/c:128",
         "/rd:true",
     ]);
 
@@ -159,7 +161,11 @@ fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
 
     let mut events = Vec::new();
 
-    for ev_node in doc.root_element().children().filter(|n| n.has_tag_name("Event")) {
+    for ev_node in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("Event"))
+    {
         let Some(sys) = ev_node.children().find(|n| n.has_tag_name("System")) else {
             continue;
         };
@@ -215,7 +221,7 @@ fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
     events
 }
 
-fn escape_html(s: &str) -> String {
+pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -268,12 +274,12 @@ fn format_alert(device_name: &str, ev: &WinEvent, rule: Option<ErrorRule>) -> St
     }
 }
 
-pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &PathBuf) -> u32 {
+pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &Path) -> u32 {
     if cfg.device_token.trim().is_empty() {
         return 0;
     }
 
-    let window_ms = (cfg.sentinel_check_seconds.max(60) * 3) * 1000;
+    let window_ms = cfg.sentinel_check_seconds.max(60).saturating_mul(3000);
     let cooldown_duration = Duration::from_secs(30 * 60);
     let mut sent_now = 0u32;
 
@@ -285,7 +291,7 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
             if state.seen_records.contains(&record_key) {
                 continue;
             }
-            state.seen_records.insert(record_key);
+            state.seen_records.insert(record_key.clone());
 
             // Строгий белый список: пропускаем все мелкие системные ошибки,
             // шлём только Level=1 (CRITICAL) или события из нашего критического словаря
@@ -320,6 +326,8 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
             if send_notify(cfg, log_path, &alert_text) {
                 state.cooldowns.insert(cooldown_key, Instant::now());
                 sent_now += 1;
+            } else {
+                state.seen_records.remove(&record_key);
             }
         }
     }
@@ -329,4 +337,22 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
     }
 
     sent_now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_filter_providers() {
+        assert!(lookup_critical_rule("Display", 4101).is_some());
+        assert!(lookup_critical_rule("unrelated", 4101).is_none());
+        assert!(lookup_critical_rule("stornvme", 129).is_some());
+    }
+    #[test]
+    fn preserves_unicode() {
+        assert_eq!(decode_utf16le(&[255, 254, 16, 4]), "А");
+        assert_eq!(truncate_text("ПК🎉!", 3), "ПК🎉...");
+        assert_eq!(escape_html("A&B <1>"), "A&amp;B &lt;1&gt;");
+    }
 }

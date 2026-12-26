@@ -1,40 +1,15 @@
 use crate::config::append_log;
 use chrono::Local;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::os::windows::fs::MetadataExt;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
+use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-#[cfg(windows)]
-#[repr(C)]
-struct ShQueryRbInfo {
-    cb_size: u32,
-    i64_size: i64,
-    i64_num_items: i64,
-}
-
-#[cfg(windows)]
-#[link(name = "shell32")]
-extern "system" {
-    fn SHQueryRecycleBinW(
-        psz_root_path: *const u16,
-        p_sh_query_rb_info: *mut ShQueryRbInfo,
-    ) -> i32;
-    fn SHEmptyRecycleBinW(
-        hwnd: *mut std::ffi::c_void,
-        psz_root_path: *const u16,
-        dw_flags: u32,
-    ) -> i32;
-}
-
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 Б".into();
+    }
     let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gb >= 1.0 {
         format!("{:.2} ГБ", gb)
@@ -49,312 +24,238 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn calc_dir_stats(dir: &Path) -> (u64, u32) {
-    let mut bytes = 0u64;
-    let mut files = 0u32;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            let (b, f) = calc_dir_stats(&path);
-            bytes += b;
-            files += f;
-        } else if meta.is_file() {
-            bytes += meta.len();
-            files += 1;
-        }
-    }
-    (bytes, files)
+pub const CATEGORIES: [&str; 5] = [
+    "Временные файлы (.tmp и .temp)",
+    "Дампы сбоев приложений",
+    "Эскизы и значки Проводника",
+    "Шейдеры DirectX, NVIDIA и AMD",
+    "Веб-кэш Chrome и Edge",
+];
+pub type Selection = [bool; CATEGORIES.len()];
+
+struct Candidate {
+    path: std::path::PathBuf,
+    size: u64,
+    modified: SystemTime,
+    category: usize,
 }
 
-fn clean_dir_recursive(
-    dir: &Path,
-    min_age: Option<Duration>,
-    now: SystemTime,
-    name_prefix_filter: Option<&[&str]>,
-    remove_empty_dirs: bool,
-    freed_bytes: &mut u64,
-    deleted_files: &mut u32,
-    had_permission_denied: &mut bool,
-) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            if e.kind() == ErrorKind::PermissionDenied {
-                *had_permission_denied = true;
-            }
-            return;
+#[derive(Default)]
+pub struct Scan {
+    files: Vec<Candidate>,
+    pub sizes: [u64; CATEGORIES.len()],
+    pub skipped: usize,
+}
+
+fn ordinary(meta: &fs::Metadata) -> bool {
+    // Пропускаем точки повторного анализа, системные и облачные файлы.
+    meta.file_attributes() & (0x400 | 0x4 | 0x1000) == 0
+}
+fn safe_directory(dir: &Path) -> bool {
+    dir.is_absolute()
+        && dir.parent().is_some()
+        && dir.ancestors().all(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+        })
+}
+fn allowed(category: usize, name: &str) -> bool {
+    match category {
+        0 => name.ends_with(".tmp") || name.ends_with(".temp"),
+        3 => true,
+        1 => name.ends_with(".dmp"),
+        2 => {
+            name.ends_with(".db")
+                && (name.starts_with("thumbcache_") || name.starts_with("iconcache_"))
         }
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-
-        if meta.is_dir() {
-            clean_dir_recursive(
-                &path,
-                min_age,
-                now,
-                None,
-                true,
-                freed_bytes,
-                deleted_files,
-                had_permission_denied,
-            );
-            if remove_empty_dirs {
-                let can_remove = match min_age {
-                    None => true,
-                    Some(age_limit) => meta
-                        .modified()
-                        .map(|m| now.duration_since(m).unwrap_or(Duration::ZERO) >= age_limit)
-                        .unwrap_or(false),
-                };
-                if can_remove {
-                    if let Err(e) = fs::remove_dir(&path) {
-                        if e.kind() == ErrorKind::PermissionDenied {
-                            *had_permission_denied = true;
-                        }
-                    }
+        4 => name.split_once('_').is_some_and(|(key, suffix)| {
+            key.len() == 16
+                && key.bytes().all(|c| c.is_ascii_hexdigit())
+                && matches!(suffix, "0" | "1" | "s")
+        }),
+        _ => false,
+    }
+}
+impl Scan {
+    fn collect(&mut self, root: &Path, category: usize, now: SystemTime) {
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            if !safe_directory(&dir) {
+                if dir.try_exists().unwrap_or(true) {
+                    self.skipped += 1;
                 }
+                continue;
             }
-        } else if meta.is_file() {
-            if let Some(prefixes) = name_prefix_filter {
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !prefixes.iter().any(|p| fname.starts_with(p)) {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                self.skipped += 1;
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    self.skipped += 1;
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    self.skipped += 1;
+                    continue;
+                };
+                if !ordinary(&meta) {
                     continue;
                 }
-            }
-
-            if let Some(age_limit) = min_age {
+                if meta.is_dir() && matches!(category, 0 | 3) {
+                    pending.push(entry.path());
+                    continue;
+                }
+                if !meta.is_file()
+                    || meta.len() == 0
+                    || !allowed(
+                        category,
+                        &entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                    )
+                {
+                    continue;
+                }
                 let Ok(modified) = meta.modified() else {
                     continue;
                 };
-                let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
-                if age < age_limit {
+                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(7 * 86400)
+                {
                     continue;
                 }
-            }
-
-            let size = meta.len();
-            match fs::remove_file(&path) {
-                Ok(_) => {
-                    *freed_bytes += size;
-                    *deleted_files += 1;
-                }
-                Err(e) => {
-                    if e.kind() == ErrorKind::PermissionDenied {
-                        *had_permission_denied = true;
-                    }
-                }
+                self.sizes[category] = self.sizes[category].saturating_add(meta.len());
+                self.files.push(Candidate {
+                    path: entry.path(),
+                    size: meta.len(),
+                    modified,
+                    category,
+                });
             }
         }
     }
+    pub fn selected_bytes(&self, selected: Selection) -> u64 {
+        self.sizes
+            .iter()
+            .zip(selected)
+            .filter(|(_, enabled)| *enabled)
+            .fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes))
+    }
+    fn remove_selected(self, selected: Selection) -> (u64, usize, usize) {
+        let (mut bytes, mut removed, mut skipped) = (0u64, 0, 0);
+        for file in self.files {
+            if !selected[file.category] {
+                continue;
+            }
+            if file.path.parent().is_some_and(safe_directory)
+                && fs::symlink_metadata(&file.path).is_ok_and(|m| {
+                    m.is_file()
+                        && ordinary(&m)
+                        && m.len() == file.size
+                        && m.modified().ok() == Some(file.modified)
+                })
+                && fs::remove_file(&file.path).is_ok()
+            {
+                bytes = bytes.saturating_add(file.size);
+                removed += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        (bytes, removed, skipped)
+    }
 }
 
-pub fn run_cache_cleanup(log_path: &PathBuf) -> String {
+pub fn scan_cache() -> Result<Scan, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or("Не удалось найти профиль Windows")?;
+    if !safe_directory(&local) {
+        return Err("Не удалось проверить каталог профиля".into());
+    }
+    let mut scan = Scan::default();
     let now = SystemTime::now();
-    // Трогаем только файлы старше 24 часов (активные загрузки и установки не затрагиваются)
-    let min_age = Some(Duration::from_secs(24 * 3600));
-    let mut freed_bytes = 0u64;
-    let mut deleted_files = 0u32;
-    let mut perm_denied = false;
-
-    // 1. Временные файлы пользователя (%TEMP%)
-    let temp_dir = std::env::temp_dir();
-    if temp_dir.exists() {
-        clean_dir_recursive(
-            &temp_dir,
-            min_age,
-            now,
-            None,
-            false,
-            &mut freed_bytes,
-            &mut deleted_files,
-            &mut perm_denied,
-        );
+    let temp = local.join("Temp");
+    if temp
+        .canonicalize()
+        .is_ok_and(|p| Some(p) == std::env::temp_dir().canonicalize().ok())
+    {
+        scan.collect(&temp, 0, now);
     }
-
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let local_path = PathBuf::from(local_app);
-
-        // 2. Дампы сбоев Windows (CrashDumps)
-        let crash_dumps = local_path.join("CrashDumps");
-        if crash_dumps.exists() {
-            clean_dir_recursive(
-                &crash_dumps,
-                min_age,
-                now,
-                None,
-                false,
-                &mut freed_bytes,
-                &mut deleted_files,
-                &mut perm_denied,
-            );
+    scan.collect(&local.join("CrashDumps"), 1, now);
+    scan.collect(&local.join(r"Microsoft\Windows\Explorer"), 2, now);
+    for dir in [
+        "D3DSCache",
+        r"NVIDIA\DXCache",
+        r"NVIDIA\GLCache",
+        r"AMD\DxCache",
+        r"AMD\VkCache",
+    ] {
+        scan.collect(&local.join(dir), 3, now);
+    }
+    for browser in [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data"] {
+        let base = local.join(browser);
+        if !safe_directory(&base) {
+            continue;
         }
-
-        // 3. Старый кэш миниатюр Проводника
-        let explorer_cache = local_path.join("Microsoft").join("Windows").join("Explorer");
-        if explorer_cache.exists() {
-            clean_dir_recursive(
-                &explorer_cache,
-                min_age,
-                now,
-                Some(&["thumbcache_", "iconcache_"]),
-                false,
-                &mut freed_bytes,
-                &mut deleted_files,
-                &mut perm_denied,
-            );
-        }
-    }
-
-    let time_str = Local::now().format("%d.%m %H:%M");
-    let summary = if deleted_files == 0 {
-        format!("Кэш уже чист ({})", time_str)
-    } else {
-        format!(
-            "Кэш очищен: {} (файлов: {} · {})",
-            format_bytes(freed_bytes),
-            deleted_files,
-            time_str
-        )
-    };
-
-    append_log(log_path, &format!("Очистка кэша Windows: {}", summary));
-    summary
-}
-
-pub fn run_windows_update_cleanup(log_path: &PathBuf) -> String {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let dl_dir = PathBuf::from(sys_root)
-        .join("SoftwareDistribution")
-        .join("Download");
-
-    let time_str = Local::now().format("%d.%m %H:%M");
-    if !dl_dir.exists() {
-        let msg = format!("Кэш обновлений уже чист ({})", time_str);
-        append_log(log_path, &format!("Очистка обновлений Windows: {}", msg));
-        return msg;
-    }
-
-    let (before_bytes, before_files) = calc_dir_stats(&dl_dir);
-    if before_files == 0 && before_bytes == 0 {
-        let msg = format!("Кэш обновлений уже чист ({})", time_str);
-        append_log(log_path, &format!("Очистка обновлений Windows: {}", msg));
-        return msg;
-    }
-
-    let now = SystemTime::now();
-    let mut freed_bytes = 0u64;
-    let mut deleted_files = 0u32;
-    let mut perm_denied = false;
-
-    clean_dir_recursive(
-        &dl_dir,
-        None,
-        now,
-        None,
-        false,
-        &mut freed_bytes,
-        &mut deleted_files,
-        &mut perm_denied,
-    );
-
-    let (rem_bytes, rem_files) = calc_dir_stats(&dl_dir);
-
-    // Если папка защищена правами администратора — запрашиваем повышение через UAC
-    if rem_bytes > 0 && perm_denied {
-        let ps_elevated = r#"Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command','Stop-Service wuauserv -Force -ErrorAction SilentlyContinue; Remove-Item "$env:SystemRoot\SoftwareDistribution\Download\*" -Recurse -Force -ErrorAction SilentlyContinue; Start-Service wuauserv -ErrorAction SilentlyContinue'"#;
-
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_elevated,
-        ]);
-
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let _ = cmd.status();
-
-        let (after_bytes, after_files) = calc_dir_stats(&dl_dir);
-        let total_freed = before_bytes.saturating_sub(after_bytes);
-        let total_deleted = before_files.saturating_sub(after_files);
-
-        let summary = if total_freed > 0 {
-            format!(
-                "Обновления очищены: {} (файлов: {} · {})",
-                format_bytes(total_freed),
-                total_deleted.max(1),
-                time_str
-            )
-        } else {
-            format!("Требуются права администратора ({})", time_str)
+        let Ok(profiles) = fs::read_dir(base) else {
+            continue;
         };
-
-        append_log(
-            log_path,
-            &format!("Очистка обновлений Windows: {}", summary),
-        );
-        return summary;
+        for profile in profiles.flatten() {
+            let name = profile.file_name();
+            let name = name.to_string_lossy();
+            if name == "Default"
+                || name
+                    .strip_prefix("Profile ")
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                scan.collect(&profile.path().join(r"Cache\Cache_Data"), 4, now);
+            }
+        }
     }
-
-    let actual_freed = before_bytes.saturating_sub(rem_bytes).max(freed_bytes);
-    let actual_deleted = before_files.saturating_sub(rem_files).max(deleted_files);
-
-    let summary = if actual_freed == 0 && actual_deleted == 0 {
-        format!("Файлы обновлений заняты системой ({})", time_str)
-    } else {
-        format!(
-            "Обновления очищены: {} (файлов: {} · {})",
-            format_bytes(actual_freed),
-            actual_deleted,
-            time_str
-        )
-    };
-
-    append_log(
-        log_path,
-        &format!("Очистка обновлений Windows: {}", summary),
+    Ok(scan)
+}
+pub fn run_cache_cleanup(log_path: &Path, scan: Scan, selection: Selection) -> String {
+    let (bytes, removed, skipped) = scan.remove_selected(selection);
+    let result = format!(
+        "Удалено {} · файлов {removed} · пропущено {skipped} · {}",
+        format_bytes(bytes),
+        Local::now().format("%d.%m %H:%M")
     );
-    summary
+    append_log(log_path, &result);
+    result
 }
 
-pub fn run_recycle_bin_cleanup(log_path: &PathBuf) -> String {
+pub fn run_windows_update_cleanup(log_path: &Path) -> String {
+    let result = if std::process::Command::new("explorer.exe")
+        .arg("ms-settings:storagesense")
+        .spawn()
+        .is_ok()
+    {
+        "В разделе «Временные файлы» выберите очистку обновлений Windows."
+    } else {
+        "Не удалось открыть настройки хранилища Windows."
+    };
+    append_log(log_path, result);
+    result.into()
+}
+
+pub fn run_recycle_bin_cleanup(log_path: &Path) -> String {
     let time_str = Local::now().format("%d.%m %H:%M");
 
     #[cfg(windows)]
     {
-        let mut info = ShQueryRbInfo {
-            cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
-            i64_size: 0,
-            i64_num_items: 0,
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
         };
 
         let query_hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
         let items_before = if query_hr == 0 {
-            info.i64_num_items.max(0) as u64
+            info.i64NumItems.max(0) as u64
         } else {
             0
         };
         let bytes_before = if query_hr == 0 {
-            info.i64_size.max(0) as u64
+            info.i64Size.max(0) as u64
         } else {
             0
         };
@@ -365,33 +266,25 @@ pub fn run_recycle_bin_cleanup(log_path: &PathBuf) -> String {
             return msg;
         }
 
-        // SHERB_NOCONFIRMATION (0x1) | SHERB_NOPROGRESSUI (0x2) | SHERB_NOSOUND (0x4)
-        let flags = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        // Сохраняем системное подтверждение удаления.
+        let flags = 0;
         let empty_hr = unsafe { SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags) };
 
-        let mut after_info = ShQueryRbInfo {
-            cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
-            i64_size: 0,
-            i64_num_items: 0,
+        let mut after_info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
         };
-        let _ = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut after_info) };
-        let bytes_after = after_info.i64_size.max(0) as u64;
-        let freed = bytes_before.saturating_sub(bytes_after);
-
-        // 0 = S_OK, -2147418113 (0x8000FFFF) = E_UNEXPECTED (возвращается Windows, если корзина уже пуста)
-        let summary = if empty_hr == 0 || empty_hr == -2147418113 {
-            if freed > 0 || items_before > 0 {
-                format!(
-                    "Корзина очищена: {} (объектов: {} · {})",
-                    format_bytes(freed.max(bytes_before)),
-                    items_before.max(1),
-                    time_str
-                )
-            } else {
-                format!("Корзина уже пуста ({})", time_str)
-            }
+        let after_hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut after_info) };
+        let summary = if empty_hr != 0 {
+            format!("Не удалось очистить корзину (код {empty_hr:#x})")
+        } else if after_hr != 0 || query_hr != 0 || after_info.i64NumItems != 0 {
+            "Не удалось подтвердить полную очистку корзины".to_string()
         } else {
-            format!("Не удалось очистить корзину (код {:#x})", empty_hr)
+            format!(
+                "Корзина очищена: {} (объектов: {items_before} · {time_str})",
+                format_bytes(bytes_before)
+            )
         };
 
         append_log(log_path, &format!("Очистка корзины: {}", summary));
@@ -402,4 +295,67 @@ pub fn run_recycle_bin_cleanup(log_path: &PathBuf) -> String {
     {
         format!("Доступно только в Windows ({})", time_str)
     }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_filter_never_descends() {
+        let root = std::env::temp_dir().join(format!("luce-filter-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let sub = root.join("nested");
+        fs::create_dir(&sub).unwrap();
+        let allowed = root.join("thumbcache_1.db");
+        let other = root.join("other.db");
+        let nested = sub.join("thumbcache_2.db");
+        for p in [&allowed, &other, &nested] {
+            fs::write(p, b"123").unwrap()
+        }
+        let mut scan = Scan::default();
+        scan.collect(&root, 2, SystemTime::now());
+        assert!(scan.files.is_empty());
+        scan.collect(&root, 2, SystemTime::now() + Duration::from_secs(8 * 86400));
+        assert!(allowed.exists());
+        assert_eq!(scan.remove_selected([true; 5]), (3, 1, 0));
+        assert!(!allowed.exists());
+        assert!(other.exists() && nested.exists());
+        fs::remove_file(other).unwrap();
+        fs::remove_file(nested).unwrap();
+        fs::remove_dir(sub).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
+
+#[test]
+fn only_simple_http_cache_entries() {
+    assert!(allowed(4, "1234567890abcdef_0"));
+    for file in [
+        "Cookies",
+        "Login Data",
+        "index",
+        "data_0",
+        "1234567890abcdef_0.txt",
+        "History",
+    ] {
+        assert!(!allowed(4, file))
+    }
+}
+#[test]
+fn changed_and_unselected_files_survive() {
+    let root = std::env::temp_dir().join(format!("luce-snapshot-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("test.dmp");
+    fs::write(&path, b"before").unwrap();
+    let mut scan = Scan::default();
+    let now = SystemTime::now() + Duration::from_secs(8 * 86400);
+    scan.collect(&root, 1, now);
+    assert_eq!(scan.remove_selected([false; 5]), (0, 0, 0));
+    let mut scan = Scan::default();
+    scan.collect(&root, 1, now);
+    fs::write(&path, b"changed").unwrap();
+    assert_eq!(scan.remove_selected([true; 5]), (0, 0, 1));
+    assert_eq!(fs::read(&path).unwrap(), b"changed");
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
 }

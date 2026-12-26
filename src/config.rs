@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
@@ -13,6 +14,10 @@ pub struct Config {
     pub sentinel_check_seconds: u64,
     #[serde(default)]
     pub offline_alerts_enabled: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_enabled: bool,
+    #[serde(default)]
+    pub light_theme: bool,
 
     // AOMEI Backupper
     #[serde(default)]
@@ -76,6 +81,8 @@ impl Default for Config {
             heartbeat_interval_minutes: 60,
             sentinel_check_seconds: 60,
             offline_alerts_enabled: false,
+            check_updates_enabled: true,
+            light_theme: false,
             aomei_enabled: false,
             aomei_backup_dir: String::new(),
             aomei_max_age_days: 7,
@@ -103,12 +110,6 @@ pub struct DiskInfo {
     pub bus_type: String,
     #[serde(default)]
     pub size_label: String,
-    #[serde(default)]
-    pub temperature: Option<u32>,
-    #[serde(default)]
-    pub wear_percent: Option<u32>,
-    #[serde(default)]
-    pub power_on_hours: Option<u64>,
     #[serde(default = "default_true")]
     pub healthy: bool,
     #[serde(default)]
@@ -125,11 +126,19 @@ pub struct RuntimeStatus {
     #[serde(default)]
     pub driver_status: String,
     #[serde(default)]
+    pub driver_updates: Vec<String>,
+    #[serde(default)]
+    pub driver_waiting: Vec<String>,
+    #[serde(default)]
     pub notified_drivers: Vec<String>,
     #[serde(default)]
     pub last_uptime_alert_ts: i64,
     #[serde(default)]
     pub disks: Vec<DiskInfo>,
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
+    #[serde(default)]
+    pub disks_checked: String,
     #[serde(default)]
     pub disk_health_summary: String,
     #[serde(default = "default_true")]
@@ -138,6 +147,18 @@ pub struct RuntimeStatus {
     pub alerted_smart_disks: Vec<String>,
     #[serde(default)]
     pub last_cache_cleanup: Option<String>,
+    #[serde(default)]
+    pub shutdown_at_ts: i64,
+    #[serde(default)]
+    pub shutdown_warned: bool,
+    #[serde(default)]
+    pub refresh_requested: bool,
+    #[serde(default)]
+    pub refreshing: bool,
+    #[serde(default)]
+    pub detected_drivers: String,
+    #[serde(default)]
+    pub last_uptime_telegram_ts: i64,
 }
 
 impl Default for RuntimeStatus {
@@ -148,13 +169,23 @@ impl Default for RuntimeStatus {
             errors_sent_count: 0,
             aomei_status: String::new(),
             driver_status: String::new(),
+            driver_updates: Vec::new(),
+            driver_waiting: Vec::new(),
             notified_drivers: Vec::new(),
             last_uptime_alert_ts: 0,
             disks: Vec::new(),
+            volumes: Vec::new(),
+            disks_checked: String::new(),
             disk_health_summary: String::new(),
             disk_health_ok: true,
             alerted_smart_disks: Vec::new(),
             last_cache_cleanup: None,
+            shutdown_at_ts: 0,
+            shutdown_warned: false,
+            refresh_requested: false,
+            refreshing: false,
+            detected_drivers: String::new(),
+            last_uptime_telegram_ts: 0,
         }
     }
 }
@@ -166,41 +197,113 @@ pub fn get_app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn save_config(config_path: &PathBuf, cfg: &Config) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(config_path, json).map_err(|e| e.to_string())
-}
+impl Config {
+    pub fn for_export(&self) -> Self {
+        let mut copy = self.clone();
+        copy.device_token.clear();
+        copy.chat_id.clear();
+        copy
+    }
 
-pub fn load_or_create_config(config_path: &PathBuf) -> (Config, bool) {
-    if config_path.exists() {
-        if let Ok(content) = fs::read_to_string(config_path) {
-            if let Ok(cfg) = serde_json::from_str::<Config>(&content) {
-                return (cfg, false);
-            }
+    fn validate(&self) -> Result<(), String> {
+        let url = url::Url::parse(self.server_url.trim()).map_err(|_| "Некорректный URL")?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("Укажите HTTPS-адрес сервера без параметров и пароля".into());
         }
-    }
-
-    let default_cfg = Config::default();
-    let _ = save_config(config_path, &default_cfg);
-    (default_cfg, true)
-}
-
-pub fn load_status(status_path: &PathBuf) -> RuntimeStatus {
-    if let Ok(content) = fs::read_to_string(status_path) {
-        if let Ok(st) = serde_json::from_str::<RuntimeStatus>(&content) {
-            return st;
+        if self.device_name.trim().is_empty()
+            || !(1..=1440).contains(&self.heartbeat_interval_minutes)
+            || !(15..=3600).contains(&self.sentinel_check_seconds)
+            || !(1..=90).contains(&self.aomei_max_age_days)
+            || !(1..=60).contains(&self.uptime_max_days)
+        {
+            return Err("Проверьте имя ПК и диапазоны интервалов".into());
         }
-    }
-    RuntimeStatus::default()
-}
-
-pub fn save_status(status_path: &PathBuf, status: &RuntimeStatus) {
-    if let Ok(json) = serde_json::to_string_pretty(status) {
-        let _ = fs::write(status_path, json);
+        Ok(())
     }
 }
 
-pub fn append_log(log_path: &PathBuf, message: &str) {
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let data = serde_json::to_vec_pretty(value)?;
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
+    cfg.validate()?;
+    write_json(path, cfg).map_err(|e| e.to_string())
+}
+
+pub fn load_or_create_config(path: &Path) -> Result<(Config, bool), String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let cfg: Config = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            cfg.validate()?;
+            Ok((cfg, false))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            save_config(path, &cfg)?;
+            Ok((cfg, true))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_status(path: &Path) -> io::Result<RuntimeStatus> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RuntimeStatus::default()),
+        Err(e) => Err(e),
+    }
+}
+pub fn load_status(path: &Path) -> RuntimeStatus {
+    read_status(path).unwrap_or_default()
+}
+
+// Блокируется отдельный файл, поскольку сам JSON заменяется через rename.
+pub fn edit_status(path: &Path, edit: impl FnOnce(&mut RuntimeStatus)) -> io::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut st = read_status(path)?;
+    edit(&mut st);
+    write_json(path, &st)
+}
+
+pub fn request_refresh(path: &Path) {
+    if let Err(e) = edit_status(path, |st| st.refresh_requested = true) {
+        append_log(
+            &path.with_file_name("luce-core.log"),
+            &format!("Ошибка запроса обновления: {e}"),
+        );
+    }
+}
+
+pub fn append_log(log_path: &Path, message: &str) {
     use chrono::Local;
     use std::fs::OpenOptions;
     use std::io::Write;
@@ -212,9 +315,26 @@ pub fn append_log(log_path: &PathBuf, message: &str) {
     }
 }
 
-pub fn read_recent_logs(log_path: &PathBuf, max_lines: usize) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(log_path) else {
+pub fn read_recent_logs(log_path: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(log_path) else {
         return Vec::new();
+    };
+    let start = file
+        .metadata()
+        .map(|m| m.len().saturating_sub(256 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file.take(256 * 1024).read_to_end(&mut bytes).is_err()
+    {
+        return Vec::new();
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let content = if start > 0 {
+        content.split_once('\n').map_or("", |(_, tail)| tail)
+    } else {
+        &content
     };
     let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
     if lines.len() <= max_lines {
@@ -222,4 +342,85 @@ pub fn read_recent_logs(log_path: &PathBuf, max_lines: usize) -> Vec<String> {
     } else {
         lines[lines.len() - max_lines..].to_vec()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_config_is_preserved() {
+        let path = std::env::temp_dir().join(format!("luce-broken-{}.json", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"{bad")
+            .unwrap();
+        assert!(load_or_create_config(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{bad");
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn export_omits_credentials() {
+        let cfg = Config {
+            device_token: "test-secret".into(),
+            chat_id: "test-chat".into(),
+            ..Default::default()
+        };
+        let exported = serde_json::to_string(&cfg.for_export()).unwrap();
+        assert!(!exported.contains("test-secret") && !exported.contains("test-chat"));
+        assert_eq!(cfg.device_token, "test-secret");
+    }
+    #[test]
+    fn validate_settings() {
+        for addr in [
+            "http://localhost",
+            "https://a:b@example.com",
+            "https://example.com/?q=123",
+            "file:///c:/",
+        ] {
+            assert!(Config {
+                server_url: addr.into(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(Config {
+            heartbeat_interval_minutes: u64::MAX,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Config::default().validate().is_ok());
+    }
+    #[test]
+    fn parallel_updates_survive() {
+        let path = std::env::temp_dir().join(format!("luce-status-{}.json", std::process::id()));
+        assert!(!path.exists() && !path.with_extension("lock").exists());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        edit_status(&path, |s| s.errors_sent_count += 1).unwrap()
+                    }
+                });
+            }
+        });
+        assert_eq!(read_status(&path).unwrap().errors_sent_count, 20);
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn old_status_still_loads() {
+        let st: RuntimeStatus = serde_json::from_str(r#"{"errors_sent_count":7}"#).unwrap();
+        assert!(!st.refresh_requested);
+        assert_eq!(st.errors_sent_count, 7);
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Volume {
+    pub drive: String,
+    pub total: u64,
+    pub free: u64,
 }

@@ -1,9 +1,10 @@
 use crate::config::{append_log, Config, RuntimeStatus};
 use crate::network::{format_network_error, get_retry, send_notify};
+use crate::sentinel::escape_html;
 use crate::toast::send_windows_toast;
 use chrono::{Local, Utc};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -52,8 +53,8 @@ fn reg_query_output(args: &[&str]) -> Option<String> {
 fn extract_reg_value(text: &str, value_name: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with(value_name) {
-            let rest = trimmed[value_name.len()..].trim_start();
+        if let Some(rest) = trimmed.strip_prefix(value_name) {
+            let rest = rest.trim_start();
             if let Some(after_type) = rest.strip_prefix("REG_SZ") {
                 return Some(after_type.trim().to_string());
             }
@@ -94,7 +95,8 @@ fn detect_gpu_drivers() -> (Option<String>, Option<String>) {
         }
     }
 
-    let base = r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let base =
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     for idx in 0..8 {
         let subkey = format!(r"{}\{:04}", base, idx);
         let Some(out) = reg_query_output(&["query", &subkey]) else {
@@ -259,20 +261,24 @@ pub fn check_driver_updates(
     cfg: &Config,
     app_dir: &Path,
     status: &mut RuntimeStatus,
-    log_path: &PathBuf,
+    log_path: &Path,
 ) -> bool {
+    status.driver_updates.clear();
+    status.driver_waiting.clear();
     let any_enabled = cfg.track_nvidia_gpu
         || cfg.track_amd_gpu
         || cfg.track_intel_chipset
         || cfg.track_amd_chipset;
 
     if !any_enabled {
+        status.detected_drivers = "Проверка отключена".into();
         status.driver_status = "Отключено".to_string();
         return true;
     }
 
     let detected = detect_installed_drivers();
     let summary = format_detected_summary(&detected);
+    status.detected_drivers = summary.clone();
 
     let url = format!("{}/drivers", cfg.server_url.trim().trim_end_matches('/'));
     let remote: RemoteDriversResponse = match get_retry(&url, 3) {
@@ -285,19 +291,27 @@ pub fn check_driver_updates(
             }
         },
         Err(e) => {
-            append_log(log_path, &format!("Драйверы: нет связи с сервером: {}", format_network_error(&e)));
+            append_log(
+                log_path,
+                &format!(
+                    "Драйверы: нет связи с сервером: {}",
+                    format_network_error(&e)
+                ),
+            );
             status.driver_status = format!("{} (нет связи с сервером)", summary);
             return false;
         }
     };
 
     let now_ts = Utc::now().timestamp();
-    let min_age_secs: i64 = if cfg.driver_delay_3_days { 3 * 86400 } else { 0 };
+    let min_age_secs: i64 = if cfg.driver_delay_3_days {
+        3 * 86400
+    } else {
+        0
+    };
     let now_str = Local::now().format("%d.%m.%Y %H:%M");
-    let mut updates_found = Vec::new();
-    let mut waiting_hotfix = Vec::new();
 
-    let candidates: Vec<(&str, &str, bool, &Option<String>, &Option<RemoteDriverEntry>)> = vec![
+    let candidates = vec![
         (
             "nvidia_gpu",
             "NVIDIA видеодрайвер",
@@ -328,13 +342,22 @@ pub fn check_driver_updates(
         ),
     ];
 
+    let mut compared = 0;
+    let mut missing = false;
     for (key, title, enabled, local_opt, remote_opt) in candidates {
         if !enabled {
             continue;
         }
-        let (Some(local_ver), Some(rem)) = (local_opt, remote_opt) else {
+        let Some(local_ver) = local_opt else { continue };
+        let Some(rem) = remote_opt else {
+            missing = true;
             continue;
         };
+        if parse_ver_parts(local_ver).is_empty() || parse_ver_parts(&rem.version).is_empty() {
+            missing = true;
+            continue;
+        }
+        compared += 1;
 
         if !is_newer_version(&rem.version, local_ver) {
             continue;
@@ -349,22 +372,27 @@ pub fn check_driver_updates(
 
         if age_secs < min_age_secs {
             let days_left = ((min_age_secs - age_secs) as f64 / 86400.0).ceil() as u64;
-            waiting_hotfix.push(format!(
+            status.driver_waiting.push(format!(
                 "{} {}{} (ждём ещё ~{} дн.)",
                 title, rem.version, hotfix_tag, days_left
             ));
             continue;
         }
 
-        updates_found.push(format!("{} {}{}", title, rem.version, hotfix_tag));
+        status.driver_updates.push(format!(
+            "{title}  ·  {local_ver} → {}{hotfix_tag}",
+            rem.version
+        ));
 
         let notify_id = format!("{}:{}", key, rem.version);
+        let win_id = format!("win:{notify_id}");
+        let tg_id = format!("tg:{notify_id}");
         if status.notified_drivers.contains(&notify_id) {
             continue;
         }
 
         let delay_note = if cfg.driver_delay_3_days {
-            "Прошло 3 дня без хотфиксов — можно ставить."
+            "Задержка уведомления завершена."
         } else {
             "Доступна новая версия драйвера."
         };
@@ -377,37 +405,92 @@ pub fn check_driver_updates(
             ),
         );
 
-        if cfg.driver_notify_windows {
+        if cfg.driver_notify_windows && !status.notified_drivers.contains(&win_id) {
             let toast_title = format!("Обновление: {}", title);
             let toast_body = format!(
                 "Вышла версия {}{} (сейчас {}). {}",
                 rem.version, hotfix_tag, local_ver, delay_note
             );
-            send_windows_toast(app_dir, &toast_title, &toast_body);
+            if send_windows_toast(app_dir, &toast_title, &toast_body) {
+                status.notified_drivers.push(win_id);
+            }
         }
 
-        if cfg.driver_notify_telegram && !cfg.device_token.trim().is_empty() {
+        if cfg.driver_notify_telegram
+            && !status.notified_drivers.contains(&tg_id)
+            && !cfg.device_token.trim().is_empty()
+        {
             let tg_msg = format!(
                 "🔵 <b>ДРАЙВЕРЫ</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nДоступен новый <b>{}</b>:\n— Новая версия: <b>{}{}</b>\n— Установлена: <code>{}</code>\n\n{}",
-                cfg.device_name, now_str, title, rem.version, hotfix_tag, local_ver, delay_note
+                escape_html(&cfg.device_name), now_str, title, escape_html(&rem.version), hotfix_tag, escape_html(local_ver), delay_note
             );
-            send_notify(cfg, log_path, &tg_msg);
+            if send_notify(cfg, log_path, &tg_msg) {
+                status.notified_drivers.push(tg_id);
+            }
         }
 
-        status.notified_drivers.push(notify_id);
         if status.notified_drivers.len() > 30 {
             let overflow = status.notified_drivers.len() - 30;
             status.notified_drivers.drain(0..overflow);
         }
     }
 
-    if !updates_found.is_empty() {
-        status.driver_status = format!("Доступно: {}", updates_found.join(", "));
-    } else if !waiting_hotfix.is_empty() {
-        status.driver_status = format!("Проверка хотфиксов: {}", waiting_hotfix.join(", "));
+    status.driver_status = if !status.driver_updates.is_empty() {
+        "Доступно обновление"
+    } else if !status.driver_waiting.is_empty() {
+        "Проверка хотфиксов"
+    } else if compared == 0 || missing {
+        "Недостаточно данных"
     } else {
-        status.driver_status = format!("Актуальны ({})", summary);
+        "Обновлений нет"
     }
+    .into();
 
     true
+}
+
+pub fn open_vendor_app(nvidia: bool) -> Result<(), String> {
+    let (name, relative) = if nvidia {
+        (
+            "NVIDIA App",
+            r"NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe",
+        )
+    } else {
+        (
+            "AMD Software: Adrenalin Edition",
+            r"AMD\CNext\CNext\RadeonSoftware.exe",
+        )
+    };
+    let path = ["ProgramW6432", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| Path::new(&dir).join(relative))
+        .find(|path| path.is_absolute() && path.is_file())
+        .ok_or_else(|| {
+            format!("{name} не найдено в Program Files. Проверьте установку приложения.")
+        })?;
+    Command::new(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось запустить {name}. {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_version() {
+        assert_eq!(
+            windows_ver_to_nvidia("32.0.15.6094").as_deref(),
+            Some("560.94")
+        );
+        assert_eq!(windows_ver_to_nvidia("invalid"), None);
+    }
+    #[test]
+    fn compare_versions() {
+        assert!(is_newer_version("10.2", "9.99"));
+        assert!(!is_newer_version("1.2.0", "1.2"));
+        assert!(!is_newer_version("?", "2"));
+    }
 }

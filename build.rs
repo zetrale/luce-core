@@ -3,6 +3,7 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        let _ = res.compile();
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        res.compile().expect("Windows icon resource");
     }
 }

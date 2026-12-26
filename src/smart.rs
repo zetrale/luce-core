@@ -1,8 +1,9 @@
 use crate::config::{append_log, Config, DiskInfo, RuntimeStatus};
 use crate::network::send_notify;
+use crate::sentinel::escape_html;
 use chrono::Local;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -25,12 +26,8 @@ struct PhysicalDiskRaw {
     health_status: String,
     #[serde(rename = "OperationalStatus", default)]
     operational_status: String,
-    #[serde(rename = "Temperature", default)]
-    temperature: Option<u32>,
     #[serde(rename = "Wear", default)]
     wear: Option<u32>,
-    #[serde(rename = "PowerOnHours", default)]
-    power_on_hours: Option<u64>,
 }
 
 fn format_disk_size(bytes: u64) -> String {
@@ -66,8 +63,14 @@ fn normalize_bus(raw: &str) -> String {
     }
 }
 
-pub fn check_smart_disks(cfg: &Config, status: &mut RuntimeStatus, log_path: &PathBuf) {
+pub fn check_smart_disks(cfg: &Config, status: &mut RuntimeStatus, log_path: &Path) {
+    status.volumes = local_volumes();
+    status.disks_checked = Local::now().format("%d.%m в %H:%M").to_string();
+    status.disks.clear();
+    status.disk_health_ok = false;
+    status.disk_health_summary = "Не удалось проверить состояние дисков".into();
     let ps_script = r#"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 $disks = @(Get-PhysicalDisk | ForEach-Object {
     $rc = $_ | Get-StorageReliabilityCounter
@@ -78,9 +81,7 @@ $disks = @(Get-PhysicalDisk | ForEach-Object {
         Size = if ($null -ne $_.Size) { [uint64]$_.Size } else { [uint64]0 }
         HealthStatus = "$($_.HealthStatus)"
         OperationalStatus = "$($_.OperationalStatus)"
-        Temperature = if ($rc -and $null -ne $rc.Temperature -and $rc.Temperature -gt 0 -and $rc.Temperature -lt 150) { [uint32]$rc.Temperature } else { $null }
         Wear = if ($rc -and $null -ne $rc.Wear -and $rc.Wear -le 100) { [uint32]$rc.Wear } else { $null }
-        PowerOnHours = if ($rc -and $null -ne $rc.PowerOnHours -and $rc.PowerOnHours -gt 0) { [uint64]$rc.PowerOnHours } else { $null }
     }
 })
 if ($disks.Count -eq 0) {
@@ -92,9 +93,7 @@ if ($disks.Count -eq 0) {
             Size = if ($null -ne $_.Size) { [uint64]$_.Size } else { [uint64]0 }
             HealthStatus = if ($_.Status -eq 'OK') { 'Healthy' } else { 'Unhealthy' }
             OperationalStatus = "$($_.Status)"
-            Temperature = $null
             Wear = $null
-            PowerOnHours = $null
         }
     })
 }
@@ -115,23 +114,11 @@ $disks | ConvertTo-Json -Compress
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let output = match cmd.output() {
-        Ok(out) => out,
-        Err(_) => {
-            if status.disk_health_summary.is_empty() {
-                status.disk_health_summary = "Не удалось проверить".to_string();
-            }
-            return;
-        }
+        Ok(out) if out.status.success() => out,
+        _ => return,
     };
 
     let raw_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw_str.is_empty() {
-        if status.disk_health_summary.is_empty() {
-            status.disk_health_summary = "Диски не обнаружены".to_string();
-        }
-        return;
-    }
-
     let raw_disks: Vec<PhysicalDiskRaw> = if raw_str.starts_with('[') {
         serde_json::from_str(&raw_str).unwrap_or_default()
     } else if raw_str.starts_with('{') {
@@ -152,7 +139,7 @@ $disks | ConvertTo-Json -Compress
     let mut labels = Vec::new();
     let mut parsed_disks = Vec::new();
 
-    for disk in &raw_disks {
+    for (index, disk) in raw_disks.iter().enumerate() {
         let name = if disk.friendly_name.trim().is_empty() {
             "Неизвестный диск".to_string()
         } else {
@@ -163,14 +150,17 @@ $disks | ConvertTo-Json -Compress
         let os = disk.operational_status.trim().to_lowercase();
 
         let is_healthy = (hs == "healthy" || hs == "0")
-            && (os == "ok" || os.is_empty() || os == "0");
+            && (os == "ok" || os.is_empty() || os == "2")
+            && disk.wear != Some(100);
 
         let status_label = if is_healthy {
             labels.push(format!("{} (ОК)", name));
-            "S.M.A.R.T. НОРМА".to_string()
+            "Состояние в норме".to_string()
         } else {
             all_ok = false;
-            let problem = if !disk.operational_status.trim().is_empty()
+            let problem = if disk.wear == Some(100) {
+                "Износ 100%".to_string()
+            } else if !disk.operational_status.trim().is_empty()
                 && !disk.operational_status.trim().eq_ignore_ascii_case("OK")
             {
                 disk.operational_status.trim().to_string()
@@ -180,7 +170,7 @@ $disks | ConvertTo-Json -Compress
             labels.push(format!("{} ({})", name, problem));
 
             // Безусловная отправка критического уведомления в Telegram (раз в сутки на диск)
-            let dedup_id = format!("{}:{}", name, today_key);
+            let dedup_id = format!("{index}:{name}:{today_key}");
             if !status.alerted_smart_disks.contains(&dedup_id) {
                 append_log(
                     log_path,
@@ -190,7 +180,7 @@ $disks | ConvertTo-Json -Compress
                 if !cfg.device_token.trim().is_empty() {
                     let tg_msg = format!(
                         "🔴 <b>ЗДОРОВЬЕ ДИСКА (S.M.A.R.T.)</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nДиск <b>{}</b> предупреждает об износе или скорой поломке (статус: <code>{}</code>)!\n\n<b>Что делать:</b>\n— Срочно скопируй важные файлы на другой накопитель или в облако\n— Проверь подробные показатели в CrystalDiskInfo",
-                        cfg.device_name, now_str, name, problem
+                        escape_html(&cfg.device_name), now_str, escape_html(&name), escape_html(&problem)
                     );
                     if send_notify(cfg, log_path, &tg_msg) {
                         status.alerted_smart_disks.push(dedup_id);
@@ -210,9 +200,6 @@ $disks | ConvertTo-Json -Compress
             media_type: normalize_media(&disk.media_type),
             bus_type: normalize_bus(&disk.bus_type),
             size_label: format_disk_size(disk.size_bytes),
-            temperature: disk.temperature,
-            wear_percent: disk.wear,
-            power_on_hours: disk.power_on_hours,
             healthy: is_healthy,
             status_label,
         });
@@ -221,4 +208,33 @@ $disks | ConvertTo-Json -Compress
     status.disks = parsed_disks;
     status.disk_health_ok = all_ok;
     status.disk_health_summary = labels.join(" · ");
+}
+
+// Буквы томов не соответствуют номерам физических накопителей один к одному.
+pub fn local_volumes() -> Vec<crate::config::Volume> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    };
+    let mask = unsafe { GetLogicalDrives() };
+    let mut volumes = Vec::new();
+    for i in 0..26 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let drive = format!("{}:", (b'A' + i) as char);
+        let root: Vec<u16> = format!("{drive}\\\0").encode_utf16().collect();
+        let mut total = 0;
+        let mut free = 0;
+        // DRIVE_FIXED. Не обращаемся к сетевым дискам и сменным носителям.
+        if unsafe {
+            GetDriveTypeW(root.as_ptr()) == 3
+                && GetDiskFreeSpaceExW(root.as_ptr(), std::ptr::null_mut(), &mut total, &mut free)
+                    != 0
+        } && total > 0
+            && free <= total
+        {
+            volumes.push(crate::config::Volume { drive, total, free });
+        }
+    }
+    volumes
 }

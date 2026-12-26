@@ -1,12 +1,13 @@
 [package]
 name = "luce-core"
-version = "1.0.2"
+version = "1.2.0"
 edition = "2021"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
+url = "2"
 ureq = { version = "2", features = ["json"] }
 roxmltree = "0.20"
 eframe = "0.29"
@@ -14,11 +15,13 @@ tray-icon = "0.19"
 rfd = "0.15"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
 ] }
 
 [build-dependencies]

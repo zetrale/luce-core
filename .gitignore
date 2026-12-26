@@ -3,3 +3,6 @@ luce-core.log
 config.json
 status.json
 icon.png
+status.lock
+config.*.tmp
+status.*.tmp

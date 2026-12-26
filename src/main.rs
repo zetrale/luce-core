@@ -24,7 +24,7 @@ fn acquire_single_instance(name: &str) -> bool {
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
         if handle.is_null() {
-            return true;
+            return false;
         }
         GetLastError() != ERROR_ALREADY_EXISTS
     }
@@ -39,7 +39,9 @@ fn main() {
         if !acquire_single_instance("Local\\LuceCoreUiMutex") {
             return;
         }
-        let _ = ui::run_ui();
+        if let Err(e) = ui::run_ui() {
+            report_error(&e.to_string());
+        }
         return;
     }
 
@@ -51,4 +53,13 @@ fn main() {
     }
 
     daemon::run_daemon(!is_minimized);
+}
+
+pub fn report_error(message: &str) {
+    config::append_log(&config::get_app_dir().join("luce-core.log"), message);
+    rfd::MessageDialog::new()
+        .set_title("Luce Core")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(message)
+        .show();
 }
