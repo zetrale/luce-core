@@ -6,6 +6,7 @@ mod cleaner;
 mod config;
 mod daemon;
 mod drivers;
+mod exit_signal;
 mod icon;
 mod network;
 mod sentinel;
@@ -39,7 +40,20 @@ fn main() {
         if !acquire_single_instance("Local\\LuceCoreUiMutex") {
             return;
         }
-        if let Err(e) = ui::run_ui() {
+        let exit = match exit_signal::ExitSignal::open(exit_signal::NAME) {
+            Ok(signal) => Some(signal),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if args.iter().any(|a| a == "--from-tray") {
+                    return;
+                }
+                None
+            }
+            Err(e) => {
+                report_error(&format!("Ошибка подключения к трею: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = ui::run_ui(exit) {
             report_error(&e.to_string());
         }
         return;

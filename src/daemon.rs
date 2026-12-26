@@ -87,7 +87,7 @@ fn create_shutdown_listener_window() {
 
 pub fn spawn_ui_process() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg("--ui").spawn();
+        let _ = Command::new(exe).args(["--ui", "--from-tray"]).spawn();
     }
 }
 
@@ -133,6 +133,13 @@ fn merge_checks(current: &mut RuntimeStatus, mut checks: RuntimeStatus, sent: u3
 }
 
 pub fn run_daemon(open_ui_on_start: bool) {
+    let exit = match crate::exit_signal::ExitSignal::create(crate::exit_signal::NAME) {
+        Ok(signal) => signal,
+        Err(e) => {
+            crate::report_error(&format!("Ошибка создания сигнала выхода: {e}"));
+            return;
+        }
+    };
     let app_dir = get_app_dir();
     let config_path = app_dir.join("config.json");
     let status_path = app_dir.join("status.json");
@@ -397,12 +404,16 @@ pub fn run_daemon(open_ui_on_start: bool) {
             if event.id == open_id {
                 spawn_ui_process();
             } else if event.id == quit_id {
+                if let Err(e) = exit.notify() {
+                    crate::report_error(&format!("Не удалось закрыть окно Luce Core: {e}"));
+                    continue;
+                }
                 let _ = edit_status(&status_path, |st| set_timer(st, 0));
                 if let Ok((cfg, _)) = load_or_create_config(&config_path) {
                     send_shutdown(&cfg, &log_path);
                 }
                 append_log(&log_path, "Выход из Luce Core через меню трея.");
-                std::process::exit(0);
+                return;
             }
         }
 

@@ -2441,7 +2441,60 @@ impl eframe::App for LuceApp {
     }
 }
 
-pub fn run_ui() -> eframe::Result<()> {
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(1080.0, 760.0);
+
+fn fit_window(work_area: egui::Vec2, dpi: u32) -> egui::Vec2 {
+    let logical = work_area * (96.0 / dpi.max(96) as f32);
+    // Reserve room for the native title bar, borders and a little desktop margin.
+    (logical - egui::vec2(32.0, 64.0))
+        .max(egui::vec2(1.0, 1.0))
+        .min(WINDOW_SIZE)
+        .floor()
+}
+
+fn startup_viewport() -> egui::ViewportBuilder {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForSystem, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // Query both values in physical pixels before winit sets up DPI awareness.
+    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) };
+    let dpi = unsafe { GetDpiForSystem() };
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, std::ptr::addr_of_mut!(area).cast(), 0)
+    };
+    if !previous.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
+    let size = if ok != 0 && area.right > area.left && area.bottom > area.top {
+        let work = egui::vec2(
+            (area.right - area.left) as f32,
+            (area.bottom - area.top) as f32,
+        );
+        fit_window(work, dpi)
+    } else {
+        WINDOW_SIZE
+    };
+    egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_title("Luce Core")
+        .with_icon(crate::icon::window_icon())
+}
+
+pub fn run_ui(exit: Option<crate::exit_signal::ExitSignal>) -> eframe::Result<()> {
+    if exit.as_ref().is_some_and(|e| e.wait(0).unwrap_or(false)) {
+        return Ok(());
+    }
     let cfg = match load_or_create_config(&get_app_dir().join("config.json")) {
         Ok((cfg, _)) => cfg,
         Err(e) => {
@@ -2450,18 +2503,42 @@ pub fn run_ui() -> eframe::Result<()> {
         }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([760.0, 500.0])
-            .with_title("Luce Core")
-            .with_icon(crate::icon::window_icon()),
+        viewport: startup_viewport(),
+        centered: true,
+        persist_window: false,
         ..Default::default()
     };
 
     eframe::run_native(
         "Luce Core",
         options,
-        Box::new(|cc| Ok(Box::new(LuceApp::new(cc, cfg)))),
+        Box::new(move |cc| {
+            if let Some(signal) = exit {
+                let ctx = cc.egui_ctx.clone();
+                thread::Builder::new()
+                    .name("tray-exit".into())
+                    .spawn(move || {
+                        let result = signal.wait(u32::MAX);
+                        drop(signal);
+                        match result {
+                            Ok(true) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                ctx.request_repaint();
+                                // A native file dialog can block the egui event loop.
+                                // Limit the fallback to this UI process only.
+                                thread::sleep(Duration::from_secs(3));
+                                std::process::exit(0);
+                            }
+                            Err(e) => append_log(
+                                &get_app_dir().join("luce-core.log"),
+                                &format!("Ошибка ожидания выхода: {e}"),
+                            ),
+                            Ok(false) => {}
+                        }
+                    })?;
+            }
+            Ok(Box::new(LuceApp::new(cc, cfg)))
+        }),
     )
 }
 
@@ -2905,6 +2982,21 @@ impl LuceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_window_fits_work_area() {
+        assert_eq!(fit_window(egui::vec2(1920.0, 1040.0), 96), WINDOW_SIZE);
+        assert_eq!(
+            fit_window(egui::vec2(1366.0, 728.0), 96),
+            egui::vec2(1080.0, 664.0)
+        );
+        assert_eq!(
+            fit_window(egui::vec2(1536.0, 960.0), 144),
+            egui::vec2(992.0, 576.0)
+        );
+        let viewport = startup_viewport();
+        assert_eq!(viewport.resizable, Some(false));
+        assert_eq!(viewport.maximize_button, Some(false));
+    }
     #[test]
     fn timer_rejects_invalid_intervals() {
         for bad in ["", "0", "1441", "-1", "12.5", "18446744073709551616"] {
