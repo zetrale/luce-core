@@ -1183,6 +1183,259 @@ fn number_input_with_arrows(
     });
 }
 
+fn timer_minutes(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok().filter(|m| (1..=1440).contains(m))
+}
+
+fn shutdown_label(now: chrono::DateTime<Local>, target: i64) -> String {
+    let Some(at) = chrono::DateTime::from_timestamp(target, 0).map(|dt| dt.with_timezone(&Local))
+    else {
+        return "—".into();
+    };
+    let when = if at.date_naive() == now.date_naive() {
+        "Сегодня"
+    } else {
+        "Завтра"
+    };
+    format!("{when} в {}", at.format("%H:%M"))
+}
+
+fn clock_badge(ui: &mut egui::Ui, accent: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
+    let c = rect.center();
+    let painter = ui.painter();
+    painter.circle_filled(c, 30.0, accent.gamma_multiply(0.1));
+    let line = egui::Stroke::new(2.2_f32, accent);
+    painter.circle_stroke(c, 17.0, line);
+    painter.line_segment([c, c + egui::vec2(0.0, -10.0)], line);
+    painter.line_segment([c, c + egui::vec2(8.0, 5.0)], line);
+    painter.circle_filled(c, 1.8, accent);
+}
+
+impl LuceApp {
+    fn update_controls(&mut self, ui: &mut egui::Ui, p: Palette, busy: bool, notice: Option<&str>) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                egui::RichText::new(format!("Текущая версия  v{CURRENT_VERSION}"))
+                    .strong()
+                    .color(p.text),
+            );
+            let label = if busy {
+                "Проверка…"
+            } else {
+                "Проверить сейчас"
+            };
+            if ui
+                .add_enabled(
+                    !busy,
+                    secondary_button(label, p).min_size(egui::vec2(140.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.trigger_manual_update_check();
+            }
+        });
+        ui.add_space(4.0);
+        visible_checkbox(
+            ui,
+            &mut self.edit_check_updates,
+            "Проверять обновления при открытии окна",
+        );
+        if let Some(text) = notice {
+            ui.add_space(5.0);
+            let failed = text.starts_with("Ошибка");
+            ui.colored_label(if failed { p.amber } else { p.green }, text);
+            if failed && ui.link("Открыть релизы на GitHub").clicked() {
+                open_url(GITHUB_RELEASES_URL);
+            }
+        }
+    }
+
+    fn timer_page(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.label(
+            egui::RichText::new("Таймер выключения")
+                .size(22.0)
+                .strong()
+                .color(p.text),
+        );
+        ui.add_space(16.0);
+        let now = Local::now();
+        let remaining = self.status.shutdown_at_ts.saturating_sub(now.timestamp());
+        let active = remaining > 0;
+        let minutes = timer_minutes(&self.shutdown_custom_mins);
+        let accent = if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(101, 242, 186)
+        } else {
+            egui::Color32::from_rgb(0, 115, 80)
+        };
+        let target = if active {
+            Some(self.status.shutdown_at_ts)
+        } else {
+            minutes.map(|m| now.timestamp() + m as i64 * 60)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("timer_page")
+            .show(ui, |ui| {
+                card_frame(p)
+                    .inner_margin(egui::Margin::same(22.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            clock_badge(ui, accent);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.colored_label(
+                                    p.muted,
+                                    if active {
+                                        "Осталось до выключения"
+                                    } else {
+                                        "Выбранный интервал"
+                                    },
+                                );
+                                let display = if active {
+                                    format_remaining_hms(remaining)
+                                } else {
+                                    minutes
+                                        .map(|m| match (m / 60, m % 60) {
+                                            (0, m) => format!("{m} мин"),
+                                            (h, 0) => format!("{h} ч"),
+                                            (h, m) => format!("{h} ч {m} мин"),
+                                        })
+                                        .unwrap_or_else(|| "—".into())
+                                };
+                                ui.label(
+                                    egui::RichText::new(display)
+                                        .size(28.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                            });
+                            if let Some(ts) = target {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(shutdown_label(now, ts))
+                                                .size(15.0)
+                                                .strong()
+                                                .color(accent),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        if active {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(accent, "Таймер запущен");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_sized(
+                                                [162.0, 36.0],
+                                                danger_button("Отменить таймер"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.cancel_shutdown_timer();
+                                        }
+                                    },
+                                );
+                            });
+                        } else {
+                            ui.colored_label(p.muted, "ВЫБЕРИТЕ ИНТЕРВАЛ");
+                            ui.add_space(6.0);
+                            ui.columns(4, |cols| {
+                                for (col, (mins, label)) in cols.iter_mut().zip([
+                                    (15, "15 мин"),
+                                    (30, "30 мин"),
+                                    (60, "1 час"),
+                                    (120, "2 часа"),
+                                ]) {
+                                    let button = if minutes == Some(mins) {
+                                        egui::Button::new(
+                                            egui::RichText::new(label).strong().color(accent),
+                                        )
+                                        .rounding(7.0)
+                                        .fill(accent.gamma_multiply(0.09))
+                                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                                    } else {
+                                        secondary_button(label, p)
+                                    };
+                                    if col
+                                        .add_sized([col.available_width(), 38.0], button)
+                                        .clicked()
+                                    {
+                                        self.shutdown_custom_mins = mins.to_string();
+                                    }
+                                }
+                            });
+                            ui.add_space(18.0);
+                            ui.colored_label(p.muted, "СВОЙ ИНТЕРВАЛ В МИНУТАХ");
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_sized([40.0, 36.0], secondary_button("−", p))
+                                    .on_hover_text("Уменьшить на 5 минут")
+                                    .clicked()
+                                {
+                                    self.shutdown_custom_mins =
+                                        minutes.unwrap_or(60).saturating_sub(5).max(1).to_string();
+                                }
+                                let field =
+                                    egui::TextEdit::singleline(&mut self.shutdown_custom_mins)
+                                        .desired_width(74.0)
+                                        .horizontal_align(egui::Align::Center)
+                                        .vertical_align(egui::Align::Center)
+                                        .font(egui::TextStyle::Monospace);
+                                if ui.add_sized([88.0, 36.0], field).changed() {
+                                    self.shutdown_custom_mins.retain(|c| c.is_ascii_digit());
+                                }
+                                if ui
+                                    .add_sized([40.0, 36.0], secondary_button("+", p))
+                                    .on_hover_text("Увеличить на 5 минут")
+                                    .clicked()
+                                {
+                                    self.shutdown_custom_mins =
+                                        (minutes.unwrap_or(60) + 5).min(1440).to_string();
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let parsed = timer_minutes(&self.shutdown_custom_mins);
+                                        let start = primary_button("Запустить таймер", p)
+                                            .min_size(egui::vec2(166.0, 36.0));
+                                        if ui.add_enabled(parsed.is_some(), start).clicked() {
+                                            if let Some(m) = parsed {
+                                                self.set_shutdown_timer(m);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            if timer_minutes(&self.shutdown_custom_mins).is_none() {
+                                ui.colored_label(p.red, "Введите от 1 до 1440 минут.");
+                            }
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.colored_label(
+                    p.muted,
+                    "Окно можно закрыть. Таймер продолжит работать в трее.",
+                );
+                ui.colored_label(p.muted, "Выход из Luce Core отменит выключение.");
+            });
+    }
+}
+
 fn format_remaining_hms(secs: i64) -> String {
     let s = secs.max(0);
     let h = s / 3600;
@@ -1625,92 +1878,7 @@ impl eframe::App for LuceApp {
 
                 Tab::Disks => self.disks_page(ui,p),
                 Tab::Cleanup => self.cleanup_page(ui,p,active_cleanup,cleanup_result),
-                Tab::Timer => {
-                    ui.label(
-                        egui::RichText::new("Таймер")
-                            .size(22.0)
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.add_space(16.0);
-
-                    card_frame(p).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new("ТАЙМЕР ВЫКЛЮЧЕНИЯ ПК")
-                                .size(11.0)
-                                .strong()
-                                .color(p.muted),
-                        );
-                        ui.add_space(10.0);
-
-                        let now_ts = Local::now().timestamp();
-                        let active_remaining = self.status.shutdown_at_ts.saturating_sub(now_ts);
-                        if self.status.shutdown_at_ts > 0 && active_remaining > 0 {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "ПК выключится через {}",
-                                        format_remaining_hms(active_remaining)
-                                    ))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.amber),
-                                );
-                                ui.add_space(12.0);
-                                if ui
-                                    .add_sized([115.0, 30.0], danger_button("Отменить"))
-                                    .clicked()
-                                {
-                                    self.cancel_shutdown_timer();
-                                }
-                            });
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                for (mins, label) in [
-                                    (15u64, "15 мин"),
-                                    (30, "30 мин"),
-                                    (60, "1 ч"),
-                                    (120, "2 ч"),
-                                ] {
-                                    if ui
-                                        .add_sized([72.0, 30.0], secondary_button(label, p))
-                                        .clicked()
-                                    {
-                                        self.set_shutdown_timer(mins);
-                                    }
-                                }
-                                ui.add_space(6.0);
-                                number_input_with_arrows(
-                                    ui,
-                                    &mut self.shutdown_custom_mins,
-                                    1,
-                                    1440,
-                                    5,
-                                );
-                                ui.label(egui::RichText::new("мин").color(p.muted));
-                                if ui
-                                    .add_sized([96.0, 30.0], primary_button("Запустить", p))
-                                    .clicked()
-                                {
-                                    match self.shutdown_custom_mins.parse::<u64>(){
-                                        Ok(m @ 1..=1440)=>self.set_shutdown_timer(m),
-                                        _=>crate::report_error("Укажите от 1 до 1440 минут")
-                                    }
-                                }
-                            });
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Таймер работает в трее. Выход из программы отменяет таймер.",
-                            )
-                            .size(12.0)
-                            .color(p.muted),
-                        );
-                    });
-                }
+                Tab::Timer => self.timer_page(ui,p),
 
                 Tab::Logs => {
                     ui.horizontal(|ui| {
@@ -1858,43 +2026,7 @@ impl eframe::App for LuceApp {
                                         }
                                     }
 
-                                    ui.horizontal(|ui| {
-                                        visible_checkbox(ui,
-                                            &mut self.edit_check_updates,
-                                            "Следить за обновлениями",
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let check_label = if is_checking_updates {
-                                                    "Проверка..."
-                                                } else {
-                                                    "Проверить сейчас"
-                                                };
-                                                if ui
-                                                    .add_enabled_ui(!is_checking_updates, |ui| {
-                                                        ui.add_sized(
-                                                            [136.0, 24.0],
-                                                            secondary_button(check_label, p),
-                                                        )
-                                                    })
-                                                    .inner
-                                                    .clicked()
-                                                {
-                                                    self.trigger_manual_update_check();
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    if let Some(ref notice) = update_check_notice {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new(notice)
-                                                .size(11.5)
-                                                .color(p.green),
-                                        );
-                                    }
+                                    self.update_controls(ui,p,is_checking_updates,update_check_notice.as_deref());
                                 });
 
                                 ui.add_space(10.0);
@@ -2773,6 +2905,21 @@ impl LuceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timer_rejects_invalid_intervals() {
+        for bad in ["", "0", "1441", "-1", "12.5", "18446744073709551616"] {
+            assert_eq!(timer_minutes(bad), None);
+        }
+        assert_eq!(timer_minutes("1"), Some(1));
+        assert_eq!(timer_minutes("1440"), Some(1440));
+    }
+    #[test]
+    fn timer_preview_handles_midnight() {
+        use chrono::TimeZone;
+        let now = Local.with_ymd_and_hms(2026, 12, 26, 23, 45, 0).unwrap();
+        assert_eq!(shutdown_label(now, now.timestamp() + 60), "Сегодня в 23:46");
+        assert_eq!(shutdown_label(now, now.timestamp() + 900), "Завтра в 00:00");
+    }
     #[test]
     fn installed_versions_stay_with_their_device() {
         let rows: Vec<_> = "NVIDIA 621.47 · AMD GPU 26.20.31.05 · AMD Chipset 8.11.26.148"

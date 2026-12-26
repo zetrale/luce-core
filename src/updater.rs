@@ -51,7 +51,12 @@ pub fn check_github_update() -> Result<Option<UpdateInfo>, String> {
         .set("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(15))
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            ureq::Error::Status(404, _) => {
+                "Релиз недоступен. Проверьте доступ к репозиторию в браузере.".to_string()
+            }
+            _ => e.to_string(),
+        })?;
 
     let release: GithubRelease = resp.into_json().map_err(|e| e.to_string())?;
     let clean_latest = release
