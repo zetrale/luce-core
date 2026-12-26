@@ -1,6 +1,6 @@
 use crate::config::{append_log, Config};
 use crate::network::send_notify;
-use chrono::Local;
+use crate::telegram::{escape_html, notice};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
@@ -22,8 +22,8 @@ struct WinEvent {
 }
 
 struct ErrorRule {
-    summary: &'static str,
-    solutions: &'static [&'static str],
+    title: &'static str,
+    advice: &'static str,
 }
 
 pub struct SentinelState {
@@ -46,21 +46,13 @@ fn lookup_critical_rule(provider: &str, event_id: u32) -> Option<ErrorRule> {
 
     match event_id {
         41 if p.contains("kernel-power") => Some(ErrorRule {
-            summary: "Внезапная потеря питания или критическая перезагрузка ПК",
-            solutions: &[
-                "Проверь надёжность кабеля питания и блок питания",
-                "Проверь, не перегревался ли процессор или видеокарта",
-                "Если был синий экран (BSOD) — посмотри соседнее событие BugCheck",
-            ],
+            title: "ПК неожиданно выключился",
+            advice: "Если сбой повторится, проверь питание и температуру ПК.",
         }),
         4101 if p.contains("display") || p.contains("nvlddmkm") || p.contains("amdwddmg") => {
             Some(ErrorRule {
-                summary: "Сбой видеодрайвера (перестал отвечать и был восстановлен)",
-                solutions: &[
-                    "Переустанови или откати драйвер видеокарты на стабильную версию",
-                    "Если есть разгон видеокарты — сбрось на заводские настройки",
-                    "Проверь кабель питания видеокарты и температуру под нагрузкой",
-                ],
+                title: "Видеодрайвер восстановлен",
+                advice: "Драйвер перестал отвечать. Windows перезапустила его.",
             })
         }
         7 | 11 | 51 | 55 | 129 | 153
@@ -70,29 +62,19 @@ fn lookup_critical_rule(provider: &str, event_id: u32) -> Option<ErrorRule> {
                 || p.contains("stornvme") =>
         {
             Some(ErrorRule {
-                summary: "Ошибка чтения/записи или отвала диска (SSD/HDD)",
-                solutions: &[
-                    "Сделай резервную копию важных данных прямо сейчас",
-                    "Проверь состояние диска в CrystalDiskInfo",
-                    "Проверь кабель SATA/M.2 и разъём питания накопителя",
-                ],
+                title: "Ошибка диска",
+                advice: "Скопируй важные файлы на другой диск и проверь накопитель.",
             })
         }
         1001 if p.contains("bugcheck") || p.contains("wer-systemerrorreporting") => {
             Some(ErrorRule {
-                summary: "Синий экран смерти (BSOD) — критический сбой Windows",
-                solutions: &[
-                    "Вспомни, какие драйверы или программы устанавливались недавно",
-                    "Проверь оперативную память и файлы Windows (sfc /scannow)",
-                ],
+                title: "Синий экран Windows",
+                advice: "Если сбой повторится, проверь недавно установленные драйверы.",
             })
         }
         999 if p.contains("lucetest") || p.contains("eventcreate") => Some(ErrorRule {
-            summary: "Тестовая ошибка для проверки Luce Core",
-            solutions: &[
-                "Ничего чинить не нужно — это учебная тревога",
-                "Модуль поиска критических ошибок Windows работает исправно",
-            ],
+            title: "Тест мониторинга Windows",
+            advice: "Luce Core обнаружил тестовое событие. Всё работает.",
         }),
         _ => None,
     }
@@ -221,12 +203,6 @@ fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
     events
 }
 
-pub fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 fn truncate_text(s: &str, max_chars: usize) -> String {
     let single_line = s.replace("\r\n", " ").replace('\n', " ");
     let trimmed = single_line.trim();
@@ -239,39 +215,23 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 }
 
 fn format_alert(device_name: &str, ev: &WinEvent, rule: Option<ErrorRule>) -> String {
-    let badge = if ev.level == 1 {
-        "🔴 <b>CRITICAL</b>"
-    } else {
-        "🟠 <b>ERROR</b>"
+    let badge = if ev.level == 1 { "🔴" } else { "🟠" };
+    let (title, advice) = match rule {
+        Some(rule) => (rule.title, rule.advice.to_owned()),
+        None => (
+            "Критический сбой Windows",
+            escape_html(&truncate_text(&ev.message, 180)),
+        ),
     };
-    let time_str = Local::now().format("%d.%m.%Y %H:%M");
-    let dev = escape_html(device_name);
-    let prov = escape_html(&ev.provider);
-
-    if let Some(rule) = rule {
-        let mut msg = format!(
-            "{}  ·  <b>{}</b>  ·  <code>{}</code>\n\n<b>Ошибка #{}</b>  (<code>{}</code>)\n{}\n\n<b>Что делать:</b>\n",
-            badge, dev, time_str, ev.event_id, prov, escape_html(rule.summary)
-        );
-        for sol in rule.solutions {
-            msg.push_str(&format!("— {}\n", escape_html(sol)));
-        }
-        if !ev.message.is_empty() {
-            let clean_details = escape_html(&truncate_text(&ev.message, 220));
-            msg.push_str(&format!("\n<blockquote>{}</blockquote>", clean_details));
-        }
-        msg
-    } else {
-        let details = if ev.message.is_empty() {
-            "Описание от Windows отсутствует.".to_string()
-        } else {
-            escape_html(&truncate_text(&ev.message, 320))
-        };
-        format!(
-            "{}  ·  <b>{}</b>  ·  <code>{}</code>\n\n<b>Критическая ошибка #{}</b>  (<code>{}</code>)\n\n<blockquote>{}</blockquote>",
-            badge, dev, time_str, ev.event_id, prov, details
-        )
+    let provider = ev
+        .provider
+        .strip_prefix("Microsoft-Windows-")
+        .unwrap_or(&ev.provider);
+    let mut body = format!("<code>{} · {}</code>", escape_html(provider), ev.event_id);
+    if !advice.is_empty() {
+        body = format!("{advice}\n\n{body}");
     }
+    notice(device_name, badge, title, &body)
 }
 
 pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &Path) -> u32 {
@@ -342,6 +302,25 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_event_has_short_title_and_source() {
+        let mut ev = WinEvent {
+            log_name: "System".into(),
+            provider: "Microsoft-Windows-Kernel-Power".into(),
+            event_id: 41,
+            level: 1,
+            record_id: 42,
+            message: "Details <test>".into(),
+        };
+        let text = format_alert("PC", &ev, lookup_critical_rule(&ev.provider, ev.event_id));
+        assert!(text.starts_with("🔴 <b>ПК неожиданно выключился</b>"));
+        assert!(text.contains("<code>Kernel-Power · 41</code>\n\nPC · "));
+        assert!(!text.contains("Details"));
+        ev.provider = "A&B".into();
+        let fallback = format_alert("PC", &ev, None);
+        assert!(fallback.contains("Details &lt;test&gt;\n\n<code>A&amp;B · 41</code>"));
+    }
 
     #[test]
     fn rules_filter_providers() {

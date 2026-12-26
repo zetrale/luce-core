@@ -544,10 +544,11 @@ impl LuceApp {
         };
 
         thread::spawn(move || {
-            let now = Local::now().format("%d.%m.%Y %H:%M");
-            let msg = format!(
-                "🟢 <b>TEST</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nСвязь с Luce Core работает исправно.",
-                crate::sentinel::escape_html(&cfg.device_name), now
+            let msg = crate::telegram::notice(
+                &cfg.device_name,
+                "🟢",
+                "Уведомления работают",
+                "Тестовое сообщение от Luce Core.",
             );
             send_notify(&cfg, &log_path, &msg);
             shared.lock().unwrap().is_sending_test = false;

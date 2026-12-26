@@ -1,8 +1,8 @@
 use crate::config::{append_log, Config, RuntimeStatus};
 use crate::network::{format_network_error, get_retry, send_notify};
-use crate::sentinel::escape_html;
+use crate::telegram::{escape_html, notice};
 use crate::toast::send_windows_toast;
-use chrono::{Local, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
@@ -309,12 +309,12 @@ pub fn check_driver_updates(
     } else {
         0
     };
-    let now_str = Local::now().format("%d.%m.%Y %H:%M");
-
     let candidates = vec![
         (
             "nvidia_gpu",
             "NVIDIA видеодрайвер",
+            "Доступно обновление NVIDIA",
+            "https://www.nvidia.com/en-us/drivers/",
             cfg.track_nvidia_gpu,
             &detected.nvidia_gpu,
             &remote.nvidia_gpu,
@@ -322,6 +322,8 @@ pub fn check_driver_updates(
         (
             "amd_gpu",
             "AMD видеодрайвер",
+            "Новый видеодрайвер AMD",
+            "https://www.amd.com/en/support/download/drivers.html",
             cfg.track_amd_gpu,
             &detected.amd_gpu,
             &remote.amd_gpu,
@@ -329,6 +331,8 @@ pub fn check_driver_updates(
         (
             "intel_chipset",
             "Intel чипсет драйвер",
+            "Новый драйвер чипсета Intel",
+            "https://www.intel.com/content/www/us/en/download-center/home.html",
             cfg.track_intel_chipset,
             &detected.intel_chipset,
             &remote.intel_chipset,
@@ -336,6 +340,8 @@ pub fn check_driver_updates(
         (
             "amd_chipset",
             "AMD чипсет драйвер",
+            "Новый драйвер чипсета AMD",
+            "https://www.amd.com/en/support/download/drivers.html",
             cfg.track_amd_chipset,
             &detected.amd_chipset,
             &remote.amd_chipset,
@@ -344,7 +350,7 @@ pub fn check_driver_updates(
 
     let mut compared = 0;
     let mut missing = false;
-    for (key, title, enabled, local_opt, remote_opt) in candidates {
+    for (key, title, headline, url, enabled, local_opt, remote_opt) in candidates {
         if !enabled {
             continue;
         }
@@ -420,10 +426,12 @@ pub fn check_driver_updates(
             && !status.notified_drivers.contains(&tg_id)
             && !cfg.device_token.trim().is_empty()
         {
-            let tg_msg = format!(
-                "🔵 <b>ДРАЙВЕРЫ</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nДоступен новый <b>{}</b>:\n— Новая версия: <b>{}{}</b>\n— Установлена: <code>{}</code>\n\n{}",
-                escape_html(&cfg.device_name), now_str, title, escape_html(&rem.version), hotfix_tag, escape_html(local_ver), delay_note
+            let body = format!(
+                "<code>{}</code> → <b>{}</b>{hotfix_tag}\n\n<a href=\"{url}\">Скачать драйвер</a>",
+                escape_html(local_ver),
+                escape_html(&rem.version)
             );
+            let tg_msg = notice(&cfg.device_name, "🔵", headline, &body);
             if send_notify(cfg, log_path, &tg_msg) {
                 status.notified_drivers.push(tg_id);
             }

@@ -11,6 +11,7 @@ mod icon;
 mod network;
 mod sentinel;
 mod smart;
+mod telegram;
 mod toast;
 mod ui;
 mod updater;

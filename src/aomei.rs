@@ -1,6 +1,6 @@
 use crate::config::{append_log, Config};
 use crate::network::send_notify;
-use crate::sentinel::escape_html;
+use crate::telegram::{escape_html, notice};
 use chrono::{DateTime, Local};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,7 +98,6 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
     let missing = fs::read_dir(&dir_path).is_err();
     let files = scan_backup_files(&dir_path);
     let now_sys = SystemTime::now();
-    let now_str = Local::now().format("%d.%m.%Y %H:%M");
     let max_age = Duration::from_secs(cfg.aomei_max_age_days.max(1) * 24 * 3600);
     let overdue_cooldown = Duration::from_secs(24 * 3600);
 
@@ -114,9 +113,19 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
             Some(t) => t.elapsed() >= overdue_cooldown,
         };
         if should_alert && !cfg.device_token.trim().is_empty() {
-            let msg = format!(
-                "🟠 <b>AOMEI BACKUP</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\n{issue} — <code>{}</code>",
-                escape_html(&cfg.device_name), now_str, escape_html(dir_str)
+            let title = if missing {
+                "Папка AOMEI недоступна"
+            } else {
+                "Копии AOMEI не найдены"
+            };
+            let msg = notice(
+                &cfg.device_name,
+                "🟠",
+                title,
+                &format!(
+                    "Проверь папку резервных копий\n<code>{}</code>",
+                    escape_html(dir_str)
+                ),
             );
             if send_notify(cfg, log_path, &msg) {
                 state.last_overdue_alert = Some(Instant::now());
@@ -153,9 +162,11 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
                 ),
             );
             if !cfg.device_token.trim().is_empty() {
-                let msg = format!(
-                    "🟢 <b>AOMEI BACKUP</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nСоздана новая резервная копия:\n— Файл: <code>{}</code>\n— Размер: <b>{}</b>",
-                    escape_html(&cfg.device_name), now_str, escape_html(&newest.name), size_label
+                let msg = notice(
+                    &cfg.device_name,
+                    "🟢",
+                    "Найдена новая резервная копия",
+                    &format!("AOMEI Backupper · {}", size_label.replace('.', ",")),
                 );
                 if !send_notify(cfg, log_path, &msg) {
                     return format!("Копия {date_label} · ошибка уведомления");
@@ -167,15 +178,16 @@ pub fn check_aomei_backups(cfg: &Config, state: &mut AomeiState, log_path: &Path
     }
 
     if age > max_age {
-        let days = age.as_secs() / 86400;
         let should_alert = match state.last_overdue_alert {
             None => true,
             Some(t) => t.elapsed() >= overdue_cooldown,
         };
         if should_alert && !cfg.device_token.trim().is_empty() {
-            let msg = format!(
-                "🟠 <b>AOMEI BACKUP</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nРезервная копия устарела!\nПоследний бэкап был <b>{} дн. назад</b> ({}).\nПроверь расписание AOMEI Backupper.",
-                escape_html(&cfg.device_name), now_str, days, date_label
+            let msg = notice(
+                &cfg.device_name,
+                "🟠",
+                "Резервная копия устарела",
+                &format!("Последняя копия · {date_label}\nПроверь расписание AOMEI Backupper."),
             );
             if send_notify(cfg, log_path, &msg) {
                 state.last_overdue_alert = Some(Instant::now());

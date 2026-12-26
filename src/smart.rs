@@ -1,6 +1,6 @@
 use crate::config::{append_log, Config, DiskInfo, RuntimeStatus};
 use crate::network::send_notify;
-use crate::sentinel::escape_html;
+use crate::telegram::{escape_html, notice};
 use chrono::Local;
 use serde::Deserialize;
 use std::path::Path;
@@ -134,7 +134,6 @@ $disks | ConvertTo-Json -Compress
     }
 
     let today_key = Local::now().format("%Y-%m-%d").to_string();
-    let now_str = Local::now().format("%d.%m.%Y %H:%M").to_string();
     let mut all_ok = true;
     let mut labels = Vec::new();
     let mut parsed_disks = Vec::new();
@@ -178,10 +177,11 @@ $disks | ConvertTo-Json -Compress
                 );
 
                 if !cfg.device_token.trim().is_empty() {
-                    let tg_msg = format!(
-                        "🔴 <b>ЗДОРОВЬЕ ДИСКА (S.M.A.R.T.)</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nДиск <b>{}</b> предупреждает об износе или скорой поломке (статус: <code>{}</code>)!\n\n<b>Что делать:</b>\n— Срочно скопируй важные файлы на другой накопитель или в облако\n— Проверь подробные показатели в CrystalDiskInfo",
-                        escape_html(&cfg.device_name), now_str, escape_html(&name), escape_html(&problem)
+                    let body = format!(
+                        "{} · <code>{}</code>\n\nСкопируй важные файлы на другой диск и проверь S.M.A.R.T.",
+                        escape_html(&name), escape_html(&problem)
                     );
+                    let tg_msg = notice(&cfg.device_name, "🔴", "Проверь состояние диска", &body);
                     if send_notify(cfg, log_path, &tg_msg) {
                         status.alerted_smart_disks.push(dedup_id);
                         if status.alerted_smart_disks.len() > 20 {

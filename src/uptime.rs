@@ -1,8 +1,8 @@
 use crate::config::{append_log, Config, RuntimeStatus};
 use crate::network::send_notify;
-use crate::sentinel::escape_html;
+use crate::telegram::notice;
 use crate::toast::send_windows_toast;
-use chrono::{Local, Utc};
+use chrono::Utc;
 use std::path::Path;
 use std::time::Duration;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -81,10 +81,11 @@ pub fn check_uptime_alert(
         changed = true;
     }
     if tg {
-        let now_str = Local::now().format("%d.%m.%Y %H:%M");
-        let msg = format!(
-            "🟡 <b>ПЕРЕЗАГРУЗКА</b>  ·  <b>{}</b>  ·  <code>{}</code>\n\nWindows работает без настоящей перезагрузки уже <b>{}</b>.\nОбычное «Завершение работы» не сбрасывает накопившийся кэш системы — рекомендуем нажать «Перезагрузка».",
-            escape_html(&cfg.device_name), now_str, uptime_str
+        let msg = notice(
+            &cfg.device_name,
+            "🟡",
+            "Пора перезагрузить ПК",
+            &format!("Windows работает без перезагрузки уже {uptime_str}"),
         );
         if send_notify(cfg, log_path, &msg) {
             status.last_uptime_telegram_ts = now_ts;
