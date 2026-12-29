@@ -1,0 +1,1 @@
+ALTER TABLE devices ADD COLUMN heartbeat_minutes INTEGER NOT NULL DEFAULT 60 CHECK (heartbeat_minutes BETWEEN 1 AND 1440);

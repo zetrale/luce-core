@@ -156,7 +156,8 @@ pub fn send_heartbeat(cfg: &Config, log_path: &Path) -> bool {
 
     let url = format!("{}/heartbeat", cfg.server_url.trim().trim_end_matches('/'));
     let payload = ureq::json!({
-        "offline_alerts": cfg.offline_alerts_enabled
+        "offline_alerts": cfg.offline_alerts_enabled,
+        "heartbeat_interval_minutes": cfg.heartbeat_interval_minutes
     });
 
     match post_json_retry(&url, Some(&cfg.device_token), payload, 3) {

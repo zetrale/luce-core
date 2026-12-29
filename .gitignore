@@ -1,4 +1,9 @@
 /target
+.wrangler/
+/node_modules/.mf/
+bot/wrangler.json
+bot/.dev.vars*
+bot/.env*
 luce-core.log
 config.json
 status.json

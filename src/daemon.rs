@@ -246,6 +246,7 @@ pub fn run_daemon(open_ui_on_start: bool) {
         let mut sentinel_state = SentinelState::new();
         let mut aomei_state = AomeiState::new();
         let mut last_heartbeat: Option<Instant> = None;
+        let mut heartbeat_settings = None;
         let mut last_sentinel: Option<Instant> = None;
         let mut last_aomei: Option<Instant> = None;
         let mut last_drivers: Option<Instant> = None;
@@ -280,6 +281,17 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 }
             };
             status.refreshing = false;
+            // Сразу сообщаем новый интервал, даже если предыдущий был длиннее.
+            let settings = (
+                cfg.heartbeat_interval_minutes,
+                cfg.offline_alerts_enabled,
+                cfg.server_url.clone(),
+                cfg.device_token.clone(),
+            );
+            if heartbeat_settings.as_ref() != Some(&settings) {
+                last_heartbeat = None;
+                heartbeat_settings = Some(settings);
+            }
             if cfg.device_token.trim().is_empty() {
                 status.last_heartbeat = None;
                 status.last_heartbeat_ok = None;
