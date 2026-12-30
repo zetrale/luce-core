@@ -11,6 +11,7 @@ mod exit_signal;
 mod history;
 mod icon;
 mod network;
+mod release_dates;
 mod sentinel;
 mod smart;
 mod telegram;

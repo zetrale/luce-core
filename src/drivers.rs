@@ -17,6 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub struct DetectedDrivers {
     pub nvidia_gpu: Option<String>,
     pub amd_gpu: Option<String>,
+    pub amd_package: Option<String>,
     pub intel_chipset: Option<String>,
     pub amd_chipset: Option<String>,
 }
@@ -78,9 +79,10 @@ fn windows_ver_to_nvidia(win_ver: &str) -> Option<String> {
     }
 }
 
-fn detect_gpu_drivers() -> (Option<String>, Option<String>) {
+fn detect_gpu_drivers() -> (Option<String>, Option<String>, Option<String>) {
     let mut nvidia = None;
     let mut amd = None;
+    let mut package = None;
 
     if let Some(amd_cn) = reg_query_output(&[
         "query",
@@ -90,7 +92,7 @@ fn detect_gpu_drivers() -> (Option<String>, Option<String>) {
     ]) {
         if let Some(v) = extract_reg_value(&amd_cn, "RadeonSoftwareVersion") {
             if !v.is_empty() {
-                amd = Some(v);
+                package = Some(v);
             }
         }
     }
@@ -122,6 +124,11 @@ fn detect_gpu_drivers() -> (Option<String>, Option<String>) {
                 || provider.contains("amd")
                 || matching_id.contains("ven_1002"))
         {
+            if let Some(v) =
+                extract_reg_value(&out, "RadeonSoftwareVersion").filter(|v| !v.is_empty())
+            {
+                package = Some(v);
+            }
             if let Some(rel) = extract_reg_value(&out, "ReleaseVersion") {
                 let short = rel.split('-').next().unwrap_or("").trim();
                 if !short.is_empty() {
@@ -133,7 +140,7 @@ fn detect_gpu_drivers() -> (Option<String>, Option<String>) {
         }
     }
 
-    (nvidia, amd)
+    (nvidia, amd.or_else(|| package.clone()), package)
 }
 
 fn detect_chipset_drivers() -> (Option<String>, Option<String>) {
@@ -198,11 +205,12 @@ fn detect_chipset_drivers() -> (Option<String>, Option<String>) {
 }
 
 pub fn detect_installed_drivers() -> DetectedDrivers {
-    let (nvidia_gpu, amd_gpu) = detect_gpu_drivers();
+    let (nvidia_gpu, amd_gpu, amd_package) = detect_gpu_drivers();
     let (intel_chipset, amd_chipset) = detect_chipset_drivers();
     DetectedDrivers {
         nvidia_gpu,
         amd_gpu,
+        amd_package,
         intel_chipset,
         amd_chipset,
     }
@@ -270,15 +278,14 @@ pub fn check_driver_updates(
         || cfg.track_intel_chipset
         || cfg.track_amd_chipset;
 
-    if !any_enabled {
-        status.detected_drivers = "Проверка отключена".into();
-        status.driver_status = "Отключено".to_string();
-        return true;
-    }
-
     let detected = detect_installed_drivers();
     let summary = format_detected_summary(&detected);
     status.detected_drivers = summary.clone();
+    crate::release_dates::update(status, &detected, any_enabled);
+    if !any_enabled {
+        status.driver_status = "Отключено".to_string();
+        return true;
+    }
 
     let url = format!("{}/drivers", cfg.server_url.trim().trim_end_matches('/'));
     let remote: RemoteDriversResponse = match get_retry(&url, 3) {
@@ -325,7 +332,7 @@ pub fn check_driver_updates(
             "Новый видеодрайвер AMD",
             "https://www.amd.com/en/support/download/drivers.html",
             cfg.track_amd_gpu,
-            &detected.amd_gpu,
+            &detected.amd_package,
             &remote.amd_gpu,
         ),
         (
@@ -354,7 +361,12 @@ pub fn check_driver_updates(
         if !enabled {
             continue;
         }
-        let Some(local_ver) = local_opt else { continue };
+        let Some(local_ver) = local_opt else {
+            if key == "amd_gpu" && detected.amd_gpu.is_some() {
+                missing = true;
+            }
+            continue;
+        };
         let Some(rem) = remote_opt else {
             missing = true;
             continue;

@@ -7,7 +7,6 @@ use std::path::Path;
 pub struct History {
     pub since: i64,
     pub last: i64,
-    pub record: i64,
     pub events: Vec<Event>,
     pub telegram: Vec<Event>,
     pub week: String,
@@ -49,7 +48,6 @@ impl History {
             {
                 return;
             }
-            self.record = self.record.max(self.days(at));
             self.last = self.last.max(at);
         }
         self.events.push(Event {
@@ -139,7 +137,6 @@ fn thresholds() {
     h.add(t, "failure", Some(41));
     h.add(t, "failure", Some(41));
     assert_eq!(h.events.len(), 2);
-    assert_eq!(h.record, 7);
     assert_eq!(h.state(t + 86399).1, 2);
     assert_eq!(h.state(t + 86400).1, 1);
 }

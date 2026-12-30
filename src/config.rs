@@ -171,6 +171,8 @@ pub struct RuntimeStatus {
     #[serde(default)]
     pub detected_drivers: String,
     #[serde(default)]
+    pub driver_dates: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub last_uptime_telegram_ts: i64,
 }
 
@@ -200,6 +202,7 @@ impl Default for RuntimeStatus {
             refresh_requested: false,
             refreshing: false,
             detected_drivers: String::new(),
+            driver_dates: Default::default(),
             last_uptime_telegram_ts: 0,
         }
     }

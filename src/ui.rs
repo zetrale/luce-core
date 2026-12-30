@@ -3,7 +3,7 @@ mod pages;
 mod remote;
 use crate::autostart;
 use crate::cleaner::{format_bytes, scan_cache, Scan, Selection, CATEGORIES};
-use crate::cleaner::{run_cache_cleanup, run_recycle_bin_cleanup, run_windows_update_cleanup};
+use crate::cleaner::{run_cache_cleanup, run_recycle_bin_cleanup};
 use crate::config::{
     append_log, edit_status, get_app_dir, load_or_create_config, load_status, read_recent_logs,
     request_refresh, save_config, Config, DiskInfo, RuntimeStatus,
@@ -41,11 +41,11 @@ enum Tab {
 #[derive(PartialEq, Clone, Copy)]
 enum CleanupKind {
     Scan,
-    Cache(Selection),
-    WindowsUpdate,
-    Dism(bool),
-    RecycleBin,
+    Run(cleanup::Plan),
 }
+
+// The UI runs in its own process. Keep confirmed work alive after its window closes.
+static CLEANUP_JOB: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -143,7 +143,7 @@ struct LuceApp {
     weekday: usize,
     remote: crate::devices::View,
     // Таймер выключения
-    selected: Selection,
+    plan: cleanup::Plan,
     shutdown_custom_mins: String,
 
     // Основные настройки
@@ -219,10 +219,14 @@ impl LuceApp {
         let edit_aomei_dir = cfg.aomei_backup_dir.clone();
         let edit_aomei_days_str = cfg.aomei_max_age_days.to_string();
 
-        let initial_cleanup_res = status.last_cache_cleanup.clone().map(|s| {
-            let ok = !s.starts_with("Не удалось");
-            (s, ok)
-        });
+        let initial_cleanup_res = status
+            .last_cache_cleanup
+            .clone()
+            .filter(|s| !s.starts_with("В разделе «Временные файлы»"))
+            .map(|s| {
+                let ok = !s.starts_with("Не удалось");
+                (s, ok)
+            });
         let cfg_for_bg = cfg.clone();
 
         let shared = Arc::new(Mutex::new(UiShared {
@@ -264,7 +268,7 @@ impl LuceApp {
             weekday,
             remote: Default::default(),
             active_tab: Tab::Home,
-            selected: [false; CATEGORIES.len()],
+            plan: Default::default(),
             shutdown_custom_mins: "60".to_string(),
             edit_device_name,
             edit_heartbeat_str,
@@ -375,15 +379,19 @@ impl LuceApp {
                 return;
             }
             st.active_cleanup = Some(kind);
+            if kind == CleanupKind::Scan {
+                st.scan = None;
+            } else {
+                st.cleanup_result = None;
+            }
         }
 
-        thread::spawn(move || {
+        let job = thread::spawn(move || {
             let result = match kind {
                 CleanupKind::Scan => {
                     let result = scan_cache();
                     let mut st = shared.lock().unwrap();
                     st.active_cleanup = None;
-                    st.cleanup_result = None;
                     st.scan = match result {
                         Ok(scan) => Some(scan),
                         Err(e) => {
@@ -393,18 +401,26 @@ impl LuceApp {
                     };
                     return;
                 }
-                CleanupKind::Cache(selection) => {
-                    let scan = shared.lock().unwrap().scan.take().unwrap_or_default();
-                    run_cache_cleanup(&log_path, scan, selection)
+                CleanupKind::Run(plan) => {
+                    let mut results = Vec::new();
+                    if plan.files.contains(&true) {
+                        let scan = shared.lock().unwrap().scan.take().unwrap_or_default();
+                        results.push(run_cache_cleanup(&log_path, scan, plan.files));
+                    }
+                    if plan.bin {
+                        results.push(run_recycle_bin_cleanup(&log_path));
+                    }
+                    if plan.windows {
+                        shared.lock().unwrap().cleanup_result = Some((
+                            "Windows очищает компоненты. Это может занять несколько минут.".into(),
+                            true,
+                        ));
+                        results.push(crate::cleaner::dism(&log_path));
+                    }
+                    results.join("\n")
                 }
-                CleanupKind::WindowsUpdate => run_windows_update_cleanup(&log_path),
-                CleanupKind::Dism(deep) => crate::cleaner::dism(&log_path, deep),
-                CleanupKind::RecycleBin => run_recycle_bin_cleanup(&log_path),
             };
-            let is_ok = !result.starts_with("Требуются права")
-                && !result.starts_with("Не удалось")
-                && !result.starts_with("Файлы обновлений заняты");
-
+            let is_ok = !result.contains("Не удалось");
             if let Err(e) = edit_status(&status_path, |s| {
                 s.history.add(Local::now().timestamp(), &result, None);
                 s.last_cache_cleanup = Some(result.clone())
@@ -412,9 +428,17 @@ impl LuceApp {
                 append_log(&log_path, &format!("Ошибка записи status.json: {e}"));
             }
             let mut st = shared.lock().unwrap();
+            if matches!(kind,CleanupKind::Run(plan) if plan.bin) {
+                if let Some(scan) = &mut st.scan {
+                    scan.bin_bytes = None;
+                }
+            }
             st.cleanup_result = Some((result, is_ok));
             st.active_cleanup = None;
         });
+        if matches!(kind, CleanupKind::Run(_)) {
+            *CLEANUP_JOB.lock().unwrap() = Some(job);
+        }
     }
 
     fn trigger_manual_refresh(&self) {
@@ -1546,7 +1570,7 @@ impl LuceApp {
 
         let p = Palette::from_light(cfg.light_theme);
         if self.active_tab != Tab::Cleanup {
-            self.selected.fill(false);
+            self.plan = Default::default();
         }
         if self.active_tab != Tab::Devices {
             self.remote = Default::default();
@@ -1611,6 +1635,10 @@ impl LuceApp {
                     );
 
                     if resp.clicked() {
+                        if tab == Tab::Cleanup && !selected {
+                            self.plan = Default::default();
+                            self.trigger_cleanup(CleanupKind::Scan);
+                        }
                         self.active_tab = tab;
                         self.settings_notice.clear();
                         self.logs_notice.clear();
@@ -2107,7 +2135,7 @@ pub fn run_ui(exit: Option<crate::exit_signal::ExitSignal>) -> eframe::Result<()
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Luce Core",
         options,
         Box::new(move |cc| {
@@ -2137,7 +2165,17 @@ pub fn run_ui(exit: Option<crate::exit_signal::ExitSignal>) -> eframe::Result<()
             }
             Ok(Box::new(LuceApp::new(&cc.egui_ctx, cfg)))
         }),
-    )
+    );
+    let job = CLEANUP_JOB.lock().unwrap().take();
+    if let Some(job) = job {
+        if job.join().is_err() {
+            append_log(
+                &get_app_dir().join("luce-core.log"),
+                "Ошибка фоновой очистки",
+            );
+        }
+    }
+    result
 }
 
 impl LuceApp {
@@ -2292,29 +2330,68 @@ impl LuceApp {
 }
 
 fn visible_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) {
-    let response = ui.checkbox(checked, label);
-    let (_, rect) = ui.spacing().icon_rectangles(response.rect);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    let (bounds, mut response) =
+        ui.allocate_exact_size(egui::vec2(27. + galley.size().x, 22.), egui::Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, label)
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = Palette::from_light(!ui.visuals().dark_mode);
-    let fill = if *checked { p.primary_bg } else { p.inner_bg };
-    let border = if *checked || response.hovered() {
-        p.text
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(bounds.left() + 9., bounds.center().y),
+        egui::vec2(18., 18.),
+    );
+    let hover = response.hovered() || response.has_focus();
+    let color = accent(ui);
+    let edge = if *checked || hover {
+        color
     } else {
-        p.muted
+        p.muted.gamma_multiply(0.78)
+    };
+    let ink = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(7, 37, 31)
+    } else {
+        egui::Color32::WHITE
+    };
+    let fill = if *checked {
+        color
+    } else if hover {
+        color.gamma_multiply(0.12)
+    } else {
+        p.inner_bg
     };
     let painter = ui.painter();
-    painter.rect(rect, 3.0, fill, egui::Stroke::new(1.4_f32, border));
+    if hover {
+        painter.rect_filled(rect.expand(3.), 8., color.gamma_multiply(0.1));
+    }
+    painter.rect(rect, 5., fill, egui::Stroke::new(1.2_f32, edge));
     if *checked {
-        let point = |x: f32, y: f32| {
-            egui::pos2(
-                rect.left() + rect.width() * x,
-                rect.top() + rect.height() * y,
-            )
-        };
+        let c = rect.center();
         painter.add(egui::Shape::line(
-            vec![point(0.2, 0.51), point(0.42, 0.73), point(0.81, 0.28)],
-            egui::Stroke::new(2.2_f32, p.primary_fg),
+            vec![
+                c + egui::vec2(-4.5, 0.),
+                c + egui::vec2(-1., 3.3),
+                c + egui::vec2(5., -3.5),
+            ],
+            egui::Stroke::new(2.1_f32, ink),
         ));
     }
+    painter.galley(
+        egui::pos2(
+            bounds.left() + 27.,
+            bounds.center().y - galley.size().y / 2.,
+        ),
+        galley,
+        p.text,
+    );
 }
 
 fn installed_row(entry: &str) -> (&str, &str) {
@@ -2596,6 +2673,8 @@ fn both_themes_render_all_pages() {
         app.weekly = true;
         app.edit_uptime_enabled = true;
         app.edit_aomei_enabled = true;
+        app.status.detected_drivers =
+            "NVIDIA 621.47 · AMD GPU 26.20.31.05 · AMD Chipset 8.11.26.148".into();
         let mut scan = Scan::default();
         scan.sizes.fill(1234567890);
         app.shared.lock().unwrap().scan = Some(scan);
@@ -2614,7 +2693,7 @@ fn both_themes_render_all_pages() {
         ] {
             app.active_tab = tab;
             app.section = section;
-            app.selected[3] = true;
+            app.plan.files[3] = false;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2625,10 +2704,40 @@ fn both_themes_render_all_pages() {
             let _ = ctx.run(input.clone(), |ctx| app.draw(ctx));
             let out = ctx.run(input, |ctx| app.draw(ctx));
             let mut found = false;
+            let mut shader_warning = false;
+            let mut versions = Vec::new();
+            let mut dates = Vec::new();
+            let mut labels = Vec::new();
             for shape in out.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
                     let label = t.galley.text();
-                    if label.starts_with("Удалить выбранное") || label == "Сохранить настройки"
+                    let pos = t.visual_bounding_rect().min;
+                    if label.starts_with("Выпуск · ") {
+                        dates.push(label.to_owned());
+                    }
+                    if tab == Tab::Home {
+                        assert_ne!(label, "Рекорд");
+                    }
+                    if label.contains("скомпилируют шейдеры") {
+                        shader_warning = true;
+                    }
+                    if matches!(label, "621.47" | "26.20.31.05" | "8.11.26.148") {
+                        versions.push(pos);
+                    }
+                    if matches!(
+                        label,
+                        "Проверка связи, мин"
+                            | "Поиск критических ошибок, сек"
+                            | "Дней без перезагрузки"
+                            | "Уведомления"
+                    ) && pos.x > 200.
+                    {
+                        labels.push(pos.x);
+                    }
+                    if label.starts_with("Очистить выбранное") {
+                        assert!(pos.y > 640., "cleanup footer {pos:?}");
+                    }
+                    if label.starts_with("Очистить выбранное") || label == "Сохранить настройки"
                     {
                         found = true;
                         let rect = t.visual_bounding_rect();
@@ -2639,6 +2748,34 @@ fn both_themes_render_all_pages() {
             }
             if matches!(tab, Tab::Settings | Tab::Cleanup) {
                 assert!(found, "section {section}");
+            }
+            if tab == Tab::Cleanup {
+                assert!(shader_warning);
+            }
+            if tab == Tab::Settings && section == 2 {
+                assert_eq!(versions.len(), 3);
+                assert_eq!(
+                    dates,
+                    [
+                        "Выпуск · 01.12.2026",
+                        "Выпуск · 16.12.2026",
+                        "Выпуск · 03.12.2026"
+                    ]
+                );
+                assert!(versions[0].x < 390., "{versions:?}");
+                assert!(
+                    versions
+                        .windows(2)
+                        .all(|v| v[1].y > v[0].y && (v[1].x - v[0].x).abs() < 3.),
+                    "{versions:?}"
+                );
+            }
+            if tab == Tab::Settings && section == 1 {
+                assert!(labels.len() >= 4);
+                assert!(
+                    labels.iter().all(|x| (*x - labels[0]).abs() < 3.),
+                    "{labels:?}"
+                );
             }
         }
     }

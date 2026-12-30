@@ -75,7 +75,13 @@ pub(super) fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) {
 }
 fn number(ui: &mut egui::Ui, label: &str, v: &mut String, min: u64, max: u64, step: u64) {
     ui.horizontal(|ui| {
-        ui.add_sized([242., 24.], egui::Label::new(label));
+        ui.allocate_ui_with_layout(
+            egui::vec2(242., 24.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
         number_input_with_arrows(ui, v, min, max, step);
     });
 }
@@ -97,7 +103,7 @@ impl LuceApp {
                 [p.green, p.amber, p.red][level as usize],
                 format!("●  {label}"),
             );
-            ui.columns(3, |cols| {
+            ui.columns(2, |cols| {
                 for (i, (title, val)) in [
                     ("Без сбоев", format!("{days} дн.")),
                     (
@@ -112,7 +118,6 @@ impl LuceApp {
                                 .into()
                         },
                     ),
-                    ("Рекорд", format!("{} дн.", days.max(h.record))),
                 ]
                 .into_iter()
                 .enumerate()
@@ -324,22 +329,63 @@ impl LuceApp {
                         }
                     });
                 }
-                2 => section(ui, p, "ДРАЙВЕРЫ", |ui| {
-                    ui.colored_label(p.muted, &self.status.detected_drivers);
-                    toggle(ui, &mut self.edit_track_nv_gpu, "Видеокарта NVIDIA");
-                    toggle(ui, &mut self.edit_track_amd_gpu, "Видеокарта AMD");
-                    toggle(ui, &mut self.edit_track_intel_chip, "Чипсет Intel");
-                    toggle(ui, &mut self.edit_track_amd_chip, "Чипсет AMD");
-                    if self.edit_track_nv_gpu
-                        || self.edit_track_amd_gpu
-                        || self.edit_track_intel_chip
-                        || self.edit_track_amd_chip
-                    {
-                        ui.separator();
-                        toggle(ui, &mut self.edit_driver_delay_3d, "Подождать 3 дня после выхода на случай исправлений");
-                        channels(ui, &mut self.edit_driver_win, &mut self.edit_driver_tg);
-                    }
-                }),
+                2 => {
+                    section(ui, p, "УСТАНОВЛЕНО НА ЭТОМ ПК", |ui| {
+                        let installed = self.status.detected_drivers.trim();
+                        if installed.is_empty() {
+                            ui.colored_label(p.muted, "Ожидание проверки драйверов");
+                            return;
+                        }
+                        egui::Grid::new("current_drivers")
+                            .min_col_width(0.)
+                            .spacing([12., 10.])
+                            .show(ui, |ui| {
+                                for entry in installed.split('·') {
+                                    let (name, version) = installed_row(entry);
+                                    if version.is_empty() {
+                                        ui.colored_label(p.muted, name);
+                                    } else {
+                                        ui.label(name);
+                                        ui.colored_label(
+                                            accent(ui),
+                                            egui::RichText::new(version).strong(),
+                                        );
+                                        let key = entry.trim();
+                                        let date =
+                                            crate::release_dates::known_date(key).or_else(|| {
+                                                self.status
+                                                    .driver_dates
+                                                    .get(key)
+                                                    .map(String::as_str)
+                                            });
+                                        ui.colored_label(
+                                            p.muted,
+                                            match date {
+                                                Some(d) => format!("Выпуск · {d}"),
+                                                None => "Дата выпуска не подтверждена".into(),
+                                            },
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    section(ui, p, "ПРОВЕРЯТЬ ОБНОВЛЕНИЯ", |ui| {
+                        toggle(ui, &mut self.edit_track_nv_gpu, "Видеокарта NVIDIA");
+                        toggle(ui, &mut self.edit_track_amd_gpu, "Видеокарта AMD");
+                        toggle(ui, &mut self.edit_track_intel_chip, "Чипсет Intel");
+                        toggle(ui, &mut self.edit_track_amd_chip, "Чипсет AMD");
+                        if self.edit_track_nv_gpu
+                            || self.edit_track_amd_gpu
+                            || self.edit_track_intel_chip
+                            || self.edit_track_amd_chip
+                        {
+                            ui.separator();
+                            toggle(ui, &mut self.edit_driver_delay_3d, "Подождать 3 дня после выхода на случай исправлений");
+                            channels(ui, &mut self.edit_driver_win, &mut self.edit_driver_tg);
+                        }
+                    });
+                }
                 _ => {
                     section(ui, p, "РЕЗЕРВНЫЕ КОПИИ", |ui| {
                         toggle(ui, &mut self.edit_aomei_enabled, "Проверять копии AOMEI Backupper");

@@ -1,5 +1,107 @@
 use super::*;
 use crate::devices::Item;
+#[derive(Clone, Copy)]
+enum Action {
+    Connect,
+    Refresh,
+    Revoke,
+    One,
+}
+fn device_button(ui: &mut egui::Ui, p: Palette, action: Action, enabled: bool) -> bool {
+    let (label, w, primary) = match action {
+        Action::Connect => ("Разрешить через Telegram", 232., true),
+        Action::Refresh => ("Обновить все", 164., true),
+        Action::Revoke => ("Отозвать доступ", 178., false),
+        Action::One => ("Обновить", 136., false),
+    };
+    let (rect, mut response) = ui.allocate_exact_size(
+        egui::vec2(
+            w,
+            if matches!(action, Action::One) {
+                32.
+            } else {
+                38.
+            },
+        ),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let hover = enabled && response.hovered();
+    let tone = if matches!(action, Action::Revoke) {
+        p.red
+    } else {
+        accent(ui)
+    };
+    let ink = if !enabled {
+        p.muted
+    } else if primary {
+        p.bg
+    } else {
+        tone
+    };
+    let fill = if !enabled {
+        p.inner_bg
+    } else if primary {
+        tone.gamma_multiply(if hover { 0.83 } else { 1. })
+    } else if hover {
+        tone.gamma_multiply(0.15)
+    } else {
+        p.card_bg
+    };
+    let paint = ui.painter();
+    paint.rect(
+        rect,
+        10.,
+        fill,
+        egui::Stroke::new(
+            1_f32,
+            if hover || primary && enabled {
+                tone
+            } else {
+                p.border
+            },
+        ),
+    );
+    let c = egui::pos2(rect.left() + 21., rect.center().y);
+    let stroke = egui::Stroke::new(1.6_f32, ink);
+    match action {
+        Action::Refresh | Action::One => {
+            let arc = (0..=24)
+                .map(|i| c + egui::Vec2::angled(0.3 + i as f32 * 0.21) * 6.)
+                .collect();
+            paint.add(egui::Shape::line(arc, stroke));
+            paint.add(egui::Shape::line(
+                vec![
+                    c + egui::vec2(0., -5.),
+                    c + egui::vec2(4., -4.8),
+                    c + egui::vec2(4., -9.),
+                ],
+                stroke,
+            ));
+        }
+        _ => {
+            paint.circle_stroke(c, 7., stroke);
+            paint.line_segment([c - egui::vec2(3., 0.), c + egui::vec2(3., 0.)], stroke);
+            if matches!(action, Action::Connect) {
+                paint.line_segment([c - egui::vec2(0., 3.), c + egui::vec2(0., 3.)], stroke);
+            }
+        }
+    }
+    paint.text(
+        rect.center() + egui::vec2(10., 0.),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.),
+        ink,
+    );
+    enabled && response.clicked()
+}
 fn details(ui: &mut egui::Ui, p: Palette, i: &Item) {
     ui.label(format!(
         "Сигнал · {}    Интервал · {} мин    {}",
@@ -114,8 +216,43 @@ fn details(ui: &mut egui::Ui, p: Palette, i: &Item) {
 }
 impl LuceApp {
     pub(super) fn devices_page(&mut self, ui: &mut egui::Ui, p: Palette, c: &Config) {
-        ui.heading("Мои устройства");
+        let guide = ui.make_persistent_id("join_pc");
+        let mut expanded = ui.data(|data| data.get_temp::<bool>(guide).unwrap_or(false));
+        ui.horizontal(|ui| {
+            ui.heading("Мои устройства");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if expanded {
+                    "Скрыть инструкцию"
+                } else {
+                    "Как добавить ПК?"
+                };
+                if ui
+                    .add_sized([176., 34.], secondary_button(label, p))
+                    .clicked()
+                {
+                    expanded = !expanded;
+                    ui.data_mut(|data| data.insert_temp(guide, expanded));
+                }
+            });
+        });
         ui.add_space(12.);
+        if expanded {
+            section(
+                ui,
+                p,
+                "ПОДКЛЮЧЕНИЕ ЕЩЁ ОДНОГО ПК",
+                |ui| {
+                    ui.label("1. На другом ПК запустите Luce Core версии 1.3.0 или новее. Переносите только файл luce-core.exe, без config.json.");
+                    ui.label("2. Откройте «Уведомления» → «Подключить Telegram». Запустите бота с тем же аккаунтом Telegram.");
+                    ui.label("3. В «Моих устройствах» нажмите «Разрешить через Telegram» и подтвердите запрос в чате с ботом.");
+                    ui.label("4. Когда обмен разрешён на обоих ПК, нажмите здесь «Обновить все». На один аккаунт можно подключить до трёх ПК.");
+                    if ui.link("Открыть страницу загрузки Luce Core").clicked()
+                    {
+                        open_url(GITHUB_RELEASES_URL);
+                    }
+                },
+            );
+        }
         if c.device_token.is_empty() {
             if ui
                 .link("Подключите Telegram в разделе «Уведомления»")
@@ -139,14 +276,11 @@ impl LuceApp {
                 if view.list.pending {
                     ui.colored_label(p.amber, "Подтвердите запрос в Telegram в течение 10 минут.");
                 }
+                ui.add_space(4.);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.;
                     if !view.list.approved
-                        && ui
-                            .add_enabled(
-                                !view.busy && !view.list.pending,
-                                primary_button("Разрешить через Telegram", p),
-                            )
-                            .clicked()
+                        && device_button(ui, p, Action::Connect, !view.busy && !view.list.pending)
                     {
                         let mut st = self.shared.lock().unwrap();
                         let mut next = st.config.clone();
@@ -159,17 +293,11 @@ impl LuceApp {
                             Err(e) => view.error = e,
                         }
                     }
-                    if view.list.approved
-                        && ui
-                            .add_enabled(!view.busy, primary_button("Обновить все", p))
-                            .clicked()
-                    {
+                    if view.list.approved && device_button(ui, p, Action::Refresh, !view.busy) {
                         view.request(c, "refresh", "");
                     }
                     if (c.share || !view.error.is_empty())
-                        && ui
-                            .add_enabled(!view.busy, danger_button("Отозвать доступ"))
-                            .clicked()
+                        && device_button(ui, p, Action::Revoke, !view.busy)
                     {
                         let mut st = self.shared.lock().unwrap();
                         let mut next = st.config.clone();
@@ -188,7 +316,8 @@ impl LuceApp {
             for i in view.list.items.clone() {
                 card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12., 8.);
+                    ui.horizontal(|ui| {
                         ui.strong(&i.name);
                         if i.local {
                             ui.colored_label(accent(ui), "Этот ПК");
@@ -199,12 +328,11 @@ impl LuceApp {
                             "Не в сети"
                         });
                         ui.colored_label(if i.online { p.green } else { p.amber }, status);
-                        if ui
-                            .add_enabled(!view.busy, secondary_button("Обновить", p))
-                            .clicked()
-                        {
-                            view.request(c, "refresh", &i.id);
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if device_button(ui, p, Action::One, !view.busy) {
+                                view.request(c, "refresh", &i.id);
+                            }
+                        });
                     });
                     details(ui, p, &i);
                 });

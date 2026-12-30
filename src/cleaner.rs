@@ -31,7 +31,7 @@ pub const CATEGORIES: [&str; 7] = [
     "Шейдеры DirectX, NVIDIA и AMD",
     "Веб-кэш Chrome и Edge",
     "Загрузки NVIDIA App",
-    "Установщики AMD",
+    "Загрузки AMD Adrenaline",
 ];
 pub type Selection = [bool; CATEGORIES.len()];
 
@@ -48,6 +48,7 @@ pub struct Scan {
     files: Vec<Candidate>,
     pub sizes: [u64; CATEGORIES.len()],
     pub skipped: usize,
+    pub bin_bytes: Option<u64>,
     pub reasons: [Option<&'static str>; 7],
 }
 
@@ -183,6 +184,42 @@ impl Scan {
 }
 
 pub fn scan_cache() -> Result<Scan, String> {
+    scan_files(ScanMode::Preview)
+}
+
+#[test]
+#[ignore = "Read-only check against the current Windows profile"]
+fn profile_preview() {
+    let scan = scan_cache().unwrap();
+    let running = processes();
+    for (i, name) in CATEGORIES.iter().enumerate() {
+        let busy_bytes: u64 = scan
+            .files
+            .iter()
+            .filter(|f| f.category == i && blocked(&running, i, &f.path))
+            .map(|f| f.size)
+            .sum();
+        println!(
+            "{name} · {} (занято приложениями · {})",
+            format_bytes(scan.sizes[i]),
+            format_bytes(busy_bytes)
+        );
+        assert!(busy_bytes <= scan.sizes[i]);
+    }
+}
+enum ScanMode {
+    Preview,
+    BeforeDelete(Option<Vec<String>>),
+}
+impl ScanMode {
+    fn blocked(&self, category: usize, root: &Path) -> bool {
+        match self {
+            Self::Preview => false,
+            Self::BeforeDelete(running) => blocked(running, category, root),
+        }
+    }
+}
+fn scan_files(mode: ScanMode) -> Result<Scan, String> {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or("Не удалось найти профиль Windows")?;
@@ -191,28 +228,29 @@ pub fn scan_cache() -> Result<Scan, String> {
     }
     let mut scan = Scan::default();
     let now = SystemTime::now();
-    let temp = local.join("Temp");
-    if temp
-        .canonicalize()
-        .is_ok_and(|p| Some(p) == std::env::temp_dir().canonicalize().ok())
-    {
-        scan.collect(&temp, 0, now);
+    if matches!(mode, ScanMode::Preview) {
+        let temp = local.join("Temp");
+        if temp
+            .canonicalize()
+            .is_ok_and(|p| Some(p) == std::env::temp_dir().canonicalize().ok())
+        {
+            scan.collect(&temp, 0, now);
+        }
+        scan.collect(&local.join("CrashDumps"), 1, now);
+        scan.collect(&local.join(r"Microsoft\Windows\Explorer"), 2, now);
+        for dir in [
+            "D3DSCache",
+            r"NVIDIA\DXCache",
+            r"NVIDIA\GLCache",
+            r"AMD\DxCache",
+            r"AMD\VkCache",
+        ] {
+            scan.collect(&local.join(dir), 3, now);
+        }
     }
-    scan.collect(&local.join("CrashDumps"), 1, now);
-    scan.collect(&local.join(r"Microsoft\Windows\Explorer"), 2, now);
-    for dir in [
-        "D3DSCache",
-        r"NVIDIA\DXCache",
-        r"NVIDIA\GLCache",
-        r"AMD\DxCache",
-        r"AMD\VkCache",
-    ] {
-        scan.collect(&local.join(dir), 3, now);
-    }
-    let running = processes();
     for browser in [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data"] {
         let base = local.join(browser);
-        if blocked(&running, 4, &base) {
+        if mode.blocked(4, &base) {
             scan.reasons[4] = Some("Закройте браузер и фоновые процессы");
             continue;
         }
@@ -238,13 +276,13 @@ pub fn scan_cache() -> Result<Scan, String> {
     }
     let nv =
         Path::new(r"C:\ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts");
-    if !blocked(&running, 5, nv) {
+    if !mode.blocked(5, nv) {
         scan.collect(nv, 5, now);
     } else {
         scan.reasons[5] = Some("NVIDIA App или установка активна");
     }
-    if blocked(&running, 6, nv) {
-        scan.reasons[6] = Some("Возможна активная установка");
+    if mode.blocked(6, nv) {
+        scan.reasons[6] = Some("AMD или установщик активны");
     } else {
         scan.reasons[6] = Some("Нет подтверждённых остатков");
         let log = Path::new(r"C:\Program Files\AMD\CIM\Log\Install.log");
@@ -283,31 +321,72 @@ pub fn scan_cache() -> Result<Scan, String> {
             }
         }
     }
+    if matches!(mode, ScanMode::BeforeDelete(_)) {
+        return Ok(scan);
+    }
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    if unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) } == 0 {
+        scan.bin_bytes = Some(info.i64Size.max(0) as u64);
+    }
     Ok(scan)
 }
-pub fn run_cache_cleanup(log_path: &Path, scan: Scan, selection: Selection) -> String {
+pub fn run_cache_cleanup(log_path: &Path, mut scan: Scan, selection: Selection) -> String {
+    let mut notes = Vec::new();
+    if selection[4..].contains(&true) {
+        match scan_files(ScanMode::BeforeDelete(processes())) {
+            Ok(fresh) => {
+                // Keep the original identity checks for files already shown in the preview.
+                let seen: std::collections::HashMap<_, _> = scan
+                    .files
+                    .iter()
+                    .filter(|f| f.category >= 4)
+                    .map(|f| (f.path.clone(), (f.created, f.modified, f.size)))
+                    .collect();
+                scan.files.retain(|f| f.category < 4);
+                for mut f in fresh.files {
+                    if selection[f.category] {
+                        if let Some(&(created, modified, size)) = seen.get(&f.path) {
+                            f.created = created;
+                            f.modified = modified;
+                            f.size = size;
+                        }
+                        scan.files.push(f);
+                    }
+                }
+                for i in 4..7 {
+                    if selection[i] {
+                        if let Some(reason) =
+                            fresh.reasons[i].filter(|_| fresh.sizes[i] == 0 || i == 4)
+                        {
+                            notes.push(format!("{} · {reason}", CATEGORIES[i]));
+                        } else if fresh.sizes[i] == 0 {
+                            notes.push(format!("{} · нет подходящих файлов", CATEGORIES[i]));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                scan.files.retain(|f| f.category < 4);
+                notes.push(e);
+            }
+        }
+    }
     let (bytes, removed, skipped) = scan.remove_selected(selection);
     let result = format!(
         "Удалено {} · файлов {removed} · пропущено {skipped} · {}",
         format_bytes(bytes),
         Local::now().format("%d.%m %H:%M")
     );
+    let result = std::iter::once(result)
+        .chain(notes)
+        .collect::<Vec<_>>()
+        .join("\n");
     append_log(log_path, &result);
     result
-}
-
-pub fn run_windows_update_cleanup(log_path: &Path) -> String {
-    let result = if std::process::Command::new("explorer.exe")
-        .arg("ms-settings:storagesense")
-        .spawn()
-        .is_ok()
-    {
-        "В разделе «Временные файлы» выберите очистку обновлений Windows."
-    } else {
-        "Не удалось открыть настройки хранилища Windows."
-    };
-    append_log(log_path, result);
-    result.into()
 }
 
 pub fn run_recycle_bin_cleanup(log_path: &Path) -> String {
@@ -418,6 +497,11 @@ fn age_and_browser_guards() {
     assert!(blocked(&active, 4, path));
     assert!(!blocked(&active, 4, Path::new(r"C:\Microsoft\Edge")));
     assert!(blocked(&active, 5, path) && blocked(&active, 6, path));
+    for category in 4..=6 {
+        assert!(!ScanMode::Preview.blocked(category, path));
+        assert!(ScanMode::BeforeDelete(active.clone()).blocked(category, path));
+        assert!(ScanMode::BeforeDelete(None).blocked(category, path));
+    }
     assert!(!allowed(5, "update.part"));
     assert!(!allowed(6, "backup.adi"));
 }
@@ -500,7 +584,13 @@ fn blocked(list: &Option<Vec<String>>, cat: usize, path: &Path) -> bool {
                     | "msiexec.exe"
             ) || n.contains("nvinstall")
         }
-        _ => n.contains("install") || n.contains("setup") || n == "msiexec.exe" || n == "dime.exe",
+        _ => {
+            n.contains("install")
+                || n.contains("setup")
+                || n == "msiexec.exe"
+                || n == "dime.exe"
+                || n == "radeonsoftware.exe"
+        }
     })
 }
 fn remove_verified(f: &Candidate) -> bool {
@@ -536,20 +626,8 @@ fn remove_verified(f: &Candidate) -> bool {
         ) != 0
     }
 }
-fn dism_parameters(deep: bool) -> &'static str {
-    if deep {
-        "/Online /Cleanup-Image /StartComponentCleanup /ResetBase /NoRestart"
-    } else {
-        "/Online /Cleanup-Image /StartComponentCleanup /NoRestart"
-    }
-}
-#[test]
-fn reset_base_only_in_deep_mode() {
-    assert!(!dism_parameters(false).contains("ResetBase"));
-    assert!(dism_parameters(true).contains("ResetBase"));
-    assert!(dism_parameters(true).ends_with("/NoRestart"));
-}
-fn run_dism(deep: bool) -> Option<u32> {
+const COMPONENT_CLEANUP: &str = "/Online /Cleanup-Image /StartComponentCleanup /NoRestart";
+fn run_dism() -> Option<u32> {
     use windows_sys::Win32::{
         Foundation::*,
         System::{SystemInformation::GetSystemDirectoryW, Threading::*},
@@ -565,7 +643,7 @@ fn run_dism(deep: bool) -> Option<u32> {
         .copied()
         .chain("\\Dism.exe\0".encode_utf16())
         .collect();
-    let args: Vec<u16> = dism_parameters(deep).encode_utf16().chain([0]).collect();
+    let args: Vec<u16> = COMPONENT_CLEANUP.encode_utf16().chain([0]).collect();
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of_val(&info) as _;
     info.lpVerb = windows_sys::w!("runas");
@@ -583,8 +661,8 @@ fn run_dism(deep: bool) -> Option<u32> {
         ok.then_some(code)
     }
 }
-pub fn dism(log: &Path, deep: bool) -> String {
-    let msg = match run_dism(deep) {
+pub fn dism(log: &Path) -> String {
+    let msg = match run_dism() {
         Some(0) => "Очистка компонентов Windows завершена",
         Some(3010) => "Очистка завершена. Требуется перезагрузка",
         _ => "Не удалось завершить DISM. Проверьте права и журнал DISM",
