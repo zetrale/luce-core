@@ -13,3 +13,8 @@ CREATE TABLE IF NOT EXISTS driver_cache (
 CREATE INDEX IF NOT EXISTS devices_chat_seen ON devices(chat_id,last_seen DESC);
 CREATE INDEX IF NOT EXISTS pairings_expiry ON pairings(created_at);
 CREATE INDEX IF NOT EXISTS devices_offline ON devices(last_seen) WHERE offline_alerts=1;
+CREATE TABLE IF NOT EXISTS sharing (
+ device_token TEXT PRIMARY KEY REFERENCES devices(device_token) ON DELETE CASCADE,
+ nonce TEXT NOT NULL UNIQUE, started INTEGER NOT NULL, approved INTEGER NOT NULL DEFAULT 0,
+ summary TEXT, updated INTEGER NOT NULL DEFAULT 0, requested INTEGER NOT NULL DEFAULT 0
+);

@@ -94,11 +94,13 @@ pub fn spawn_ui_process() {
 #[derive(PartialEq, Debug)]
 enum TimerAction {
     Wait,
-    Warn(i64),
+    Warn(i64, bool),
+    Restart,
     Shutdown,
     Expired,
 }
 pub fn set_timer(st: &mut RuntimeStatus, target: i64) {
+    st.restart = false;
     st.shutdown_at_ts = target;
     st.shutdown_warned = false;
 }
@@ -108,15 +110,18 @@ fn tick_timer(st: &mut RuntimeStatus, now: i64) -> TimerAction {
     }
     let left = st.shutdown_at_ts.saturating_sub(now);
     if left <= 0 {
+        let restart = st.restart;
         set_timer(st, 0);
         if left < -30 {
             TimerAction::Expired
+        } else if restart {
+            TimerAction::Restart
         } else {
             TimerAction::Shutdown
         }
     } else if left <= 300 && !st.shutdown_warned {
         st.shutdown_warned = true;
-        TimerAction::Warn((left + 59) / 60)
+        TimerAction::Warn((left + 59) / 60, st.restart)
     } else {
         TimerAction::Wait
     }
@@ -124,6 +129,27 @@ fn tick_timer(st: &mut RuntimeStatus, now: i64) -> TimerAction {
 
 // UI и таймер могут измениться, пока выполняются сетевые проверки.
 fn merge_checks(current: &mut RuntimeStatus, mut checks: RuntimeStatus, sent: u32) {
+    checks.history = std::mem::take(&mut current.history);
+    checks.restart = current.restart;
+    for (title, old, new) in [
+        (
+            "Диски",
+            &current.disk_health_summary,
+            &checks.disk_health_summary,
+        ),
+        ("Драйверы", &current.driver_status, &checks.driver_status),
+        (
+            "Резервные копии",
+            &current.aomei_status,
+            &checks.aomei_status,
+        ),
+    ] {
+        if old != new && !new.is_empty() && new != "Отключено" {
+            checks
+                .history
+                .add(Local::now().timestamp(), &format!("{title} · {new}"), None);
+        }
+    }
     checks.errors_sent_count = current.errors_sent_count.saturating_add(sent);
     checks.shutdown_at_ts = current.shutdown_at_ts;
     checks.shutdown_warned = current.shutdown_warned;
@@ -145,6 +171,7 @@ pub fn run_daemon(open_ui_on_start: bool) {
     let status_path = app_dir.join("status.json");
     let log_path = app_dir.join("luce-core.log");
 
+    crate::devices::spawn(app_dir.clone());
     let _ = ensure_icon_png(&app_dir);
 
     let created = match load_or_create_config(&config_path) {
@@ -156,6 +183,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
     };
     if let Err(e) = edit_status(&status_path, |st| {
         set_timer(st, 0);
+        st.history
+            .add(Local::now().timestamp(), "Мониторинг запущен", None);
         st.refreshing = false;
     }) {
         crate::report_error(&format!("Ошибка status.json: {e}"));
@@ -214,18 +243,34 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 match edit_status(&path, |st| action = tick_timer(st, now)) {
                     Err(e) => append_log(&log, &format!("Ошибка таймера: {e}")),
                     Ok(()) => match action {
-                        TimerAction::Shutdown => {
+                        TimerAction::Restart | TimerAction::Shutdown => {
                             let mut cmd = Command::new("shutdown.exe");
-                            cmd.args(["/s", "/t", "0"]).creation_flags(CREATE_NO_WINDOW);
+                            cmd.args([
+                                if matches!(action, TimerAction::Restart) {
+                                    "/r"
+                                } else {
+                                    "/s"
+                                },
+                                "/t",
+                                "0",
+                            ])
+                            .creation_flags(CREATE_NO_WINDOW);
                             if !cmd.status().is_ok_and(|s| s.success()) {
                                 append_log(&log, "Не удалось выключить компьютер");
                             }
                         }
-                        TimerAction::Warn(mins) => {
+                        TimerAction::Warn(mins, restart) => {
                             send_windows_toast(
                                 &timer_dir,
-                                "Luce Core — Таймер выключения",
-                                &format!("Компьютер выключится примерно через {mins} мин."),
+                                "Luce Core — Таймер",
+                                &format!(
+                                    "{} примерно через {mins} мин.",
+                                    if restart {
+                                        "Перезагрузка"
+                                    } else {
+                                        "Выключение"
+                                    }
+                                ),
                             );
                         }
                         TimerAction::Expired => append_log(&log, "Просроченный таймер отменён"),
@@ -315,7 +360,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
                     status_dirty = true;
                     last_heartbeat = Some(Instant::now());
                 }
-
+            }
+            {
                 // 2. Мониторинг критических ошибок Windows
                 let sentinel_interval = Duration::from_secs(cfg.sentinel_check_seconds.max(15));
                 let need_sentinel = match last_sentinel {
@@ -384,6 +430,7 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 last_uptime = Some(Instant::now());
             }
 
+            crate::history::weekly(&cfg, &status, &log_path_bg);
             if status_dirty {
                 if let Err(e) =
                     edit_status(&status_path_bg, |st| merge_checks(st, status, sent_count))
@@ -467,10 +514,21 @@ mod tests {
         let mut st = RuntimeStatus::default();
         set_timer(&mut st, 1000);
         assert_eq!(tick_timer(&mut st, 699), TimerAction::Wait);
-        assert_eq!(tick_timer(&mut st, 700), TimerAction::Warn(5));
+        assert_eq!(tick_timer(&mut st, 700), TimerAction::Warn(5, false));
         assert_eq!(tick_timer(&mut st, 998), TimerAction::Wait);
         assert_eq!(tick_timer(&mut st, 1000), TimerAction::Shutdown);
         assert_eq!(tick_timer(&mut st, 1001), TimerAction::Wait);
+    }
+    #[test]
+    fn restart_once() {
+        let mut st = RuntimeStatus::default();
+        set_timer(&mut st, 1500);
+        st.restart = true;
+        merge_checks(&mut st, RuntimeStatus::default(), 0);
+        assert_eq!(tick_timer(&mut st, 1300), TimerAction::Warn(4, true));
+        assert_eq!(tick_timer(&mut st, 1500), TimerAction::Restart);
+        assert!(!st.restart);
+        assert_eq!(tick_timer(&mut st, 1501), TimerAction::Wait);
     }
     #[test]
     fn late_timer_expires() {

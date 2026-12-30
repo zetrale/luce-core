@@ -130,6 +130,7 @@ pub fn send_notify(cfg: &Config, log_path: &Path, text: &str) -> bool {
 
     match post_json_retry(&url, Some(&cfg.device_token), payload, 3) {
         Ok(resp) => {
+            crate::history::delivered(log_path, text);
             append_log(
                 log_path,
                 &format!(

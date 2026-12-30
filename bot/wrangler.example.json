@@ -23,5 +23,21 @@
       "enabled": true,
       "invocation_logs": false
     }
-  }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HUB",
+        "class_name": "DeviceHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "DeviceHub"
+      ]
+    }
+  ]
 }

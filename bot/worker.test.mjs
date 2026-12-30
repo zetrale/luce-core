@@ -385,3 +385,60 @@ test("D1 migration retains existing devices", () => {
   );
   db.close();
 });
+
+test("Sharing requires consent at both ends and isolates chats", async (t) => {
+  const { db, env, setup, req, cb, calls } = fixture(t);
+  await setup();
+  db.exec(
+    "INSERT INTO devices VALUES ('first','A','24',1,0,0,60),('second','B','24',1,0,0,60),('foreign','C','25',1,0,0,60)",
+  );
+  const api = (token, op, data = {}) =>
+    req("devices/" + op, data, { "X-Device-Token": token });
+  const list = async () => (await api("first", "list")).json();
+  assert.equal((await api("invalid", "list")).status, 401);
+  assert.equal((await api("first", "snapshot", { uptime: 32 })).status, 401);
+  for (const token of ["first", "foreign", "second"]) {
+    assert.equal((await api(token, "enable")).status, 200);
+    const btn = calls.at(-1).reply_markup.inline_keyboard[0][0];
+    await cb(btn.callback_data);
+    if (token === "foreign") {
+      assert.equal((await (await api(token, "list")).json()).approved, false);
+      db.exec("UPDATE sharing SET approved=1 WHERE device_token='foreign'");
+    }
+    assert.equal((await list()).items.length, token === "second" ? 2 : 1);
+  }
+  const data = {
+    uptime: 123,
+    secret: "secret",
+    backup: "C:/secret",
+    volumes: [{ drive: "E:", total: 333, free: 23 }],
+  };
+  await api("second", "snapshot", data);
+  const items = (await list()).items;
+  assert.equal(items.find((i) => !i.local).summary.uptime, 123);
+  assert.doesNotMatch(JSON.stringify(items), /first|second|foreign|secret/);
+  let sent = 0;
+  env.HUB = {
+    idFromName: (x) => x,
+    get: () => ({
+      fetch: () => {
+        sent++;
+        return Response.json(true);
+      },
+    }),
+  };
+  const id = items.find((i) => !i.local).id;
+  for (let i = 0; i < 2; i++) await api("first", "refresh", { id });
+  assert.equal(sent, 1);
+  await api("second", "disable");
+  assert.equal((await list()).items.length, 1);
+  await api("first", "refresh", { id });
+  assert.equal(sent, 1);
+  await req("unlink", {}, { "X-Device-Token": "first" });
+  assert.equal(
+    db
+      .prepare("SELECT count(*) AS c FROM sharing WHERE device_token='first'")
+      .get().c,
+    0,
+  );
+});

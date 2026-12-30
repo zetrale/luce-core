@@ -13,6 +13,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 struct WinEvent {
+    at: i64,
     log_name: String,
     provider: String,
     event_id: u32,
@@ -190,6 +191,12 @@ fn fetch_recent_events(log_name: &str, window_ms: u64) -> Vec<WinEvent> {
             .to_string();
 
         events.push(WinEvent {
+            at: sys
+                .children()
+                .find(|n| n.has_tag_name("TimeCreated"))
+                .and_then(|n| n.attribute("SystemTime"))
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map_or_else(|| chrono::Local::now().timestamp(), |t| t.timestamp()),
             log_name: log_name.to_string(),
             provider,
             event_id,
@@ -235,10 +242,6 @@ fn format_alert(device_name: &str, ev: &WinEvent, rule: Option<ErrorRule>) -> St
 }
 
 pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &Path) -> u32 {
-    if cfg.device_token.trim().is_empty() {
-        return 0;
-    }
-
     let window_ms = cfg.sentinel_check_seconds.max(60).saturating_mul(3000);
     let cooldown_duration = Duration::from_secs(30 * 60);
     let mut sent_now = 0u32;
@@ -260,6 +263,17 @@ pub fn check_windows_events(cfg: &Config, state: &mut SentinelState, log_path: &
                 continue;
             }
 
+            if ev.event_id != 999 && (ev.level == 1 || rule.is_some()) {
+                let title = rule
+                    .as_ref()
+                    .map_or("Критический сбой Windows", |r| r.title);
+                let _ = crate::config::edit_status(&log_path.with_file_name("status.json"), |s| {
+                    s.history.add(ev.at, title, Some(ev.event_id))
+                });
+            }
+            if cfg.device_token.is_empty() {
+                continue;
+            }
             let cooldown_key = (ev.provider.clone(), ev.event_id);
             if let Some(last_sent) = state.cooldowns.get(&cooldown_key) {
                 if last_sent.elapsed() < cooldown_duration {
@@ -306,6 +320,7 @@ mod tests {
     #[test]
     fn telegram_event_has_short_title_and_source() {
         let mut ev = WinEvent {
+            at: 0,
             log_name: "System".into(),
             provider: "Microsoft-Windows-Kernel-Power".into(),
             event_id: 41,

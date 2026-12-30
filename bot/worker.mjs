@@ -169,6 +169,8 @@ async function route(request, env) {
   const post = request.method === "POST";
   const db = env.DB;
 
+  if (url.pathname.startsWith("/devices/"))
+    return devices(request, env, url.pathname.slice(9), now);
   if (url.pathname === "/setup-webhook" && post) {
     const key = request.headers
       .get("Authorization")
@@ -329,6 +331,44 @@ async function handleUpdate(env, update, now) {
   const list = () => buildDevicesMessage(env, chatId, now);
   if (cb) {
     const data = cb.data;
+    if (typeof data === "string" && /^(allow|stop):[a-f0-9-]{36}$/.test(data)) {
+      const [action, nonce] = data.split(":");
+      const allow = action === "allow";
+      const sql = allow
+        ? "UPDATE sharing SET approved=1 WHERE approved=0 AND started>=? AND nonce=?"
+        : "DELETE FROM sharing WHERE nonce=?";
+      const res = await db
+        .prepare(
+          sql +
+            " AND device_token IN (SELECT device_token FROM devices WHERE chat_id=?)",
+        )
+        .bind(...(allow ? [now - 600] : []), nonce, chatId)
+        .run();
+      await answerCallbackQuery(
+        env,
+        cb.id,
+        res.meta.changes
+          ? allow
+            ? "Доступ разрешён"
+            : "Доступ закрыт"
+          : "Запрос больше не действует",
+      );
+      if (res.meta.changes)
+        await editTelegramMessage(
+          env,
+          chatId,
+          msg.message_id,
+          allow ? "Обмен сводками разрешён." : "Обмен сводками отключён.",
+          allow
+            ? {
+                inline_keyboard: [
+                  [{ text: "Отозвать доступ", callback_data: "stop:" + nonce }],
+                ],
+              }
+            : undefined,
+        );
+      return ok();
+    }
     const ack = (text) => answerCallbackQuery(env, cb.id, text);
     if (
       [
@@ -947,4 +987,187 @@ async function getLatestDrivers(env, now, cron) {
     });
   }
   return refreshing || cache;
+}
+
+// Only a fixed refresh signal travels over the socket. Summaries use authenticated HTTPS.
+export class DeviceHub {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  fetch(req) {
+    const tag = new URL(req.url).pathname.slice(1);
+    const sockets = this.ctx.getWebSockets(tag);
+    if (req.headers.get("Upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      for (const ws of sockets) ws.close(1000, "Reconnected");
+      this.ctx.acceptWebSocket(server, [tag]);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    for (const ws of sockets) {
+      try {
+        ws.send("refresh");
+        return json(true);
+      } catch {}
+    }
+    return json(false);
+  }
+  webSocketMessage(ws) {
+    ws.close(1008, "Receive only");
+  }
+  webSocketClose(ws, code) {
+    ws.close(code === 1000 ? 1000 : 1001);
+  }
+  webSocketError(ws) {
+    ws.close(1011);
+  }
+}
+function summary(data) {
+  const num = (x) => (Number.isSafeInteger(x) && x >= 0 ? x : null);
+  const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
+  const label = (x) =>
+    typeof x === "string" && !/[\\/:]/.test(x) ? clean(x, 100) : "";
+  return {
+    version: label(data.version),
+    build: num(data.build),
+    uptime: num(data.uptime),
+    battery: num(data.battery),
+    days: num(data.days),
+    last: num(data.last),
+    drivers: label(data.drivers),
+    backup: label(data.backup),
+    disks: list(data.disks, 16).map((x) => ({
+      name: label(x.name),
+      ok: x.ok === true,
+    })),
+    volumes: list(data.volumes, 26).map((x) => ({
+      drive: /^[A-Z]:?$/.test(x.drive) ? x.drive : "",
+      total: num(x.total),
+      free: num(x.free),
+    })),
+    events: list(data.events, 3).map((x) => ({
+      code: num(x.code),
+      at: num(x.at),
+    })),
+  };
+}
+async function devices(req, env, op, now) {
+  const token = req.headers.get("X-Device-Token");
+  if (
+    !token ||
+    token.length > 128 ||
+    (op !== "socket" && req.method !== "POST")
+  )
+    return unauthorized();
+  const db = env.DB;
+  const me = await db
+    .prepare(
+      "SELECT d.chat_id,d.name,s.* FROM devices d LEFT JOIN sharing s USING(device_token) WHERE d.device_token=?",
+    )
+    .bind(token)
+    .first();
+  if (!me) return unauthorized();
+  if (op === "disable") {
+    await db
+      .prepare("DELETE FROM sharing WHERE device_token=?")
+      .bind(token)
+      .run();
+    return json({ approved: false });
+  }
+  if (op === "enable" && !me.approved) {
+    const nonce = crypto.randomUUID();
+    const result = await db
+      .prepare(
+        "INSERT INTO sharing(device_token,nonce,started) VALUES(?,?,?) ON CONFLICT(device_token) DO UPDATE SET nonce=excluded.nonce,started=excluded.started WHERE approved=0 AND started<=?",
+      )
+      .bind(token, nonce, now, now - 60)
+      .run();
+    if (result.meta.changes) {
+      try {
+        await sendTelegram(
+          env,
+          me.chat_id,
+          "Разрешить ПК <b>" +
+            escapeHtml(me.name) +
+            "</b> обмен сводками с другими подтверждёнными ПК этого аккаунта? Срок запроса — 10 минут.",
+          {
+            inline_keyboard: [
+              [
+                { text: "Разрешить", callback_data: "allow:" + nonce },
+                { text: "Отказать", callback_data: "stop:" + nonce },
+              ],
+            ],
+          },
+        );
+      } catch (e) {
+        await db
+          .prepare("DELETE FROM sharing WHERE nonce=? AND approved=0")
+          .bind(nonce)
+          .run();
+        throw e;
+      }
+    }
+    return json({ approved: false, pending: true });
+  }
+  if (!me.approved)
+    return op === "list"
+      ? json({ approved: false, pending: !!me.nonce && now - me.started < 600 })
+      : unauthorized();
+  const hub = () => env.HUB.get(env.HUB.idFromName(String(me.chat_id)));
+  if (op === "socket" && req.headers.get("Upgrade") === "websocket")
+    return hub().fetch("https://hub/" + me.nonce, {
+      headers: { Upgrade: "websocket" },
+    });
+  if (op === "snapshot") {
+    const data = await readBody(req);
+    if (!data || !Number.isSafeInteger(data.uptime))
+      return new Response("Invalid snapshot", { status: 400 });
+    const res = await db
+      .prepare(
+        "UPDATE sharing SET summary=?,updated=? WHERE device_token=? AND nonce=? AND approved=1",
+      )
+      .bind(JSON.stringify(summary(data)), Date.now(), token, me.nonce)
+      .run();
+    return res.meta.changes ? json({ approved: true }) : unauthorized();
+  }
+  if (!["list", "refresh", "enable"].includes(op)) return unauthorized();
+  const rows = (
+    await db
+      .prepare(
+        "SELECT d.*,s.nonce,s.updated,s.summary FROM devices d JOIN sharing s USING(device_token) WHERE d.chat_id=? AND s.approved=1 AND EXISTS(SELECT 1 FROM sharing WHERE device_token=? AND approved=1 AND nonce=?) ORDER BY d.last_seen DESC LIMIT 3",
+      )
+      .bind(me.chat_id, token, me.nonce)
+      .all()
+  ).results;
+  const target = op === "refresh" ? (await readBody(req))?.id : null;
+  const items = await Promise.all(
+    rows.map(async (r) => {
+      const id = await deviceId(r.device_token);
+      let sent = null;
+      if (op === "refresh" && (target === "" || target === id)) {
+        const res = await db
+          .prepare(
+            "UPDATE sharing SET requested=? WHERE nonce=? AND approved=1 AND requested<=?",
+          )
+          .bind(now, r.nonce, now - 10)
+          .run();
+        if (res.meta.changes)
+          sent = await (await hub().fetch("https://hub/" + r.nonce)).json();
+      }
+      return {
+        id,
+        name: r.name,
+        local: r.device_token === token,
+        online:
+          r.notified !== 1 &&
+          now - r.last_seen <= r.heartbeat_minutes * 60 + GRACE_SECONDS,
+        seen: r.last_seen,
+        minutes: r.heartbeat_minutes,
+        silent: !r.offline_alerts,
+        updated: r.updated,
+        summary: JSON.parse(r.summary),
+        sent,
+      };
+    }),
+  );
+  return json({ approved: true, items });
 }

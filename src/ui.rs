@@ -1,3 +1,6 @@
+mod cleanup;
+mod pages;
+mod remote;
 use crate::autostart;
 use crate::cleaner::{format_bytes, scan_cache, Scan, Selection, CATEGORIES};
 use crate::cleaner::{run_cache_cleanup, run_recycle_bin_cleanup, run_windows_update_cleanup};
@@ -14,6 +17,7 @@ use crate::updater::{check_github_update, UpdateInfo, CURRENT_VERSION};
 use crate::uptime::{format_uptime, get_uptime_duration};
 use chrono::Local;
 use eframe::egui;
+use pages::*;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +29,7 @@ const GITHUB_RELEASES_URL: &str = "https://github.com/zetrale/luce-core/releases
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Home,
+    Devices,
     Notifications,
     Logs,
     Disks,
@@ -38,6 +43,7 @@ enum CleanupKind {
     Scan,
     Cache(Selection),
     WindowsUpdate,
+    Dism(bool),
     RecycleBin,
 }
 
@@ -59,7 +65,6 @@ struct Palette {
     green: egui::Color32,
     red: egui::Color32,
     amber: egui::Color32,
-    gray_dot: egui::Color32,
 }
 
 impl Palette {
@@ -82,7 +87,6 @@ impl Palette {
                 green: egui::Color32::from_rgb(22, 163, 74),
                 red: egui::Color32::from_rgb(220, 38, 38),
                 amber: egui::Color32::from_rgb(217, 119, 6),
-                gray_dot: egui::Color32::from_rgb(156, 163, 175),
             }
         } else {
             Self {
@@ -102,7 +106,6 @@ impl Palette {
                 green: egui::Color32::from_rgb(74, 222, 128),
                 red: egui::Color32::from_rgb(248, 113, 113),
                 amber: egui::Color32::from_rgb(250, 204, 21),
-                gray_dot: egui::Color32::from_rgb(120, 120, 128),
             }
         }
     }
@@ -134,6 +137,11 @@ struct LuceApp {
     last_refresh: Instant,
     active_tab: Tab,
 
+    section: usize,
+    restart: bool,
+    weekly: bool,
+    weekday: usize,
+    remote: crate::devices::View,
     // Таймер выключения
     selected: Selection,
     shutdown_custom_mins: String,
@@ -174,15 +182,17 @@ struct LuceApp {
 }
 
 impl LuceApp {
-    fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
-        setup_fonts(&cc.egui_ctx);
+    fn new(ctx: &egui::Context, cfg: Config) -> Self {
+        setup_fonts(ctx);
 
         let app_dir = get_app_dir();
         let config_path = app_dir.join("config.json");
         let status_path = app_dir.join("status.json");
         let log_path = app_dir.join("luce-core.log");
 
-        setup_visuals(&cc.egui_ctx, cfg.light_theme);
+        setup_visuals(ctx, cfg.light_theme);
+        let weekly = cfg.weekly;
+        let weekday = cfg.weekday as usize;
 
         let status = load_status(&status_path);
         let logs = read_recent_logs(&log_path, 200);
@@ -248,6 +258,11 @@ impl LuceApp {
             status,
             logs,
             last_refresh: Instant::now(),
+            section: 0,
+            restart: false,
+            weekly,
+            weekday,
+            remote: Default::default(),
             active_tab: Tab::Home,
             selected: [false; CATEGORIES.len()],
             shutdown_custom_mins: "60".to_string(),
@@ -280,6 +295,8 @@ impl LuceApp {
     }
 
     fn apply_loaded_config_to_edits(&mut self, cfg: &Config) {
+        self.weekly = cfg.weekly;
+        self.weekday = cfg.weekday as usize;
         self.edit_device_name = cfg.device_name.clone();
         self.edit_heartbeat_str = cfg.heartbeat_interval_minutes.to_string();
         self.edit_sentinel_str = cfg.sentinel_check_seconds.to_string();
@@ -307,14 +324,33 @@ impl LuceApp {
     fn set_shutdown_timer(&mut self, minutes: u64) {
         let mins = minutes.clamp(1, 1440);
         let target = Local::now().timestamp() + (mins as i64) * 60;
-        if let Err(e) = edit_status(&self.status_path, |s| crate::daemon::set_timer(s, target)) {
+        if let Err(e) = edit_status(&self.status_path, |s| {
+            crate::daemon::set_timer(s, target);
+            s.restart = self.restart;
+            s.history.add(
+                Local::now().timestamp(),
+                if s.restart {
+                    "Запланирована перезагрузка"
+                } else {
+                    "Запланировано выключение"
+                },
+                None,
+            )
+        }) {
             crate::report_error(&format!("Таймер не изменён: {e}"));
             return;
         }
         self.status = load_status(&self.status_path);
         append_log(
             &self.log_path,
-            &format!("Установлен таймер выключения ПК: через {} мин.", mins),
+            &format!(
+                "Таймер · {} через {mins} мин.",
+                if self.restart {
+                    "Перезагрузка"
+                } else {
+                    "Выключение"
+                }
+            ),
         );
     }
 
@@ -324,7 +360,8 @@ impl LuceApp {
             return;
         }
         self.status = load_status(&self.status_path);
-        append_log(&self.log_path, "Таймер выключения ПК отменён.");
+        crate::history::event(&self.log_path, "Таймер отменён");
+        append_log(&self.log_path, "Таймер отменён");
     }
 
     fn trigger_cleanup(&self, kind: CleanupKind) {
@@ -361,6 +398,7 @@ impl LuceApp {
                     run_cache_cleanup(&log_path, scan, selection)
                 }
                 CleanupKind::WindowsUpdate => run_windows_update_cleanup(&log_path),
+                CleanupKind::Dism(deep) => crate::cleaner::dism(&log_path, deep),
                 CleanupKind::RecycleBin => run_recycle_bin_cleanup(&log_path),
             };
             let is_ok = !result.starts_with("Требуются права")
@@ -368,6 +406,7 @@ impl LuceApp {
                 && !result.starts_with("Файлы обновлений заняты");
 
             if let Err(e) = edit_status(&status_path, |s| {
+                s.history.add(Local::now().timestamp(), &result, None);
                 s.last_cache_cleanup = Some(result.clone())
             }) {
                 append_log(&log_path, &format!("Ошибка записи status.json: {e}"));
@@ -652,6 +691,7 @@ impl LuceApp {
                                 return;
                             }
                             imported.server_url = st.config.server_url.clone();
+                            imported.share = st.config.share;
                             imported.device_token = st.config.device_token.clone();
                             imported.chat_id = st.config.chat_id.clone();
                             if let Err(e) = save_config(&self.config_path, &imported) {
@@ -702,6 +742,14 @@ fn draw_nav_icon(ui: &mut egui::Ui, tab: Tab, color: egui::Color32) {
                 egui::Rounding::same(1.0),
                 stroke,
             );
+        }
+        Tab::Devices => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c - egui::vec2(0., 2.), egui::vec2(14., 10.)),
+                2.,
+                stroke,
+            );
+            painter.line_segment([c + egui::vec2(-4., 6.), c + egui::vec2(4., 6.)], stroke);
         }
         Tab::Notifications => {
             // Колокольчик
@@ -843,7 +891,15 @@ fn dashboard(
         .shutdown_at_ts
         .saturating_sub(Local::now().timestamp());
     let timer = if left > 0 {
-        format_remaining_hms(left)
+        format!(
+            "{} · {}",
+            if status.restart {
+                "Перезагрузка"
+            } else {
+                "Выключение"
+            },
+            format_remaining_hms(left)
+        )
     } else {
         "Выключен".into()
     };
@@ -1040,23 +1096,6 @@ fn log_line_color(line: &str, p: Palette) -> egui::Color32 {
     }
 }
 
-fn format_short_event_line(line: &str) -> (String, String) {
-    // Ожидаем формат "[YYYY-MM-DD HH:MM:SS] Сообщение"
-    if let Some(rest) = line.strip_prefix('[') {
-        if let Some(close_idx) = rest.find(']') {
-            let ts = &rest[..close_idx];
-            let msg = rest[close_idx + 1..].trim();
-            let short_time = ts
-                .split_whitespace()
-                .nth(1)
-                .and_then(|t| t.get(..5))
-                .unwrap_or(ts);
-            return (format!("[{}]", short_time), msg.to_string());
-        }
-    }
-    (String::new(), line.to_string())
-}
-
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(font_data) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
@@ -1241,7 +1280,7 @@ impl LuceApp {
             }
         });
         ui.add_space(4.0);
-        visible_checkbox(
+        toggle(
             ui,
             &mut self.edit_check_updates,
             "Проверять обновления при открытии окна",
@@ -1258,7 +1297,7 @@ impl LuceApp {
 
     fn timer_page(&mut self, ui: &mut egui::Ui, p: Palette) {
         ui.label(
-            egui::RichText::new("Таймер выключения")
+            egui::RichText::new("Таймер")
                 .size(22.0)
                 .strong()
                 .color(p.text),
@@ -1285,6 +1324,17 @@ impl LuceApp {
                     .inner_margin(egui::Margin::same(22.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if active {
+                            self.restart = self.status.restart;
+                        }
+                        ui.add_enabled_ui(!active, |ui| {
+                            ui.horizontal(|ui| {
+                                for (val, name) in [(false, "Выключить"), (true, "Перезагрузить")] {
+                                    choice(ui, p, name, self.restart == val, || self.restart = val);
+                                }
+                            });
+                        });
+                        ui.add_space(12.);
                         ui.horizontal(|ui| {
                             clock_badge(ui, accent);
                             ui.add_space(8.0);
@@ -1292,7 +1342,11 @@ impl LuceApp {
                                 ui.colored_label(
                                     p.muted,
                                     if active {
-                                        "Осталось до выключения"
+                                        if self.restart {
+                                            "До перезагрузки"
+                                        } else {
+                                            "До выключения"
+                                        }
                                     } else {
                                         "Выбранный интервал"
                                     },
@@ -1339,10 +1393,7 @@ impl LuceApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .add_sized(
-                                                [162.0, 36.0],
-                                                danger_button("Отменить таймер"),
-                                            )
+                                            .add_sized([162.0, 36.0], danger_button("Отменить таймер"))
                                             .clicked()
                                         {
                                             self.cancel_shutdown_timer();
@@ -1428,11 +1479,7 @@ impl LuceApp {
                         }
                     });
                 ui.add_space(10.0);
-                ui.colored_label(
-                    p.muted,
-                    "Окно можно закрыть. Таймер продолжит работать в трее.",
-                );
-                ui.colored_label(p.muted, "Выход из Luce Core отменит выключение.");
+                warning(ui, p, "Окно можно закрыть. Таймер продолжит работать в трее.\nВыход из Luce Core отменит таймер.");
             });
     }
 }
@@ -1451,6 +1498,11 @@ fn format_remaining_hms(secs: i64) -> String {
 
 impl eframe::App for LuceApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+impl LuceApp {
+    fn draw(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(250));
 
         if self.last_refresh.elapsed() >= Duration::from_secs(1) {
@@ -1493,6 +1545,12 @@ impl eframe::App for LuceApp {
         };
 
         let p = Palette::from_light(cfg.light_theme);
+        if self.active_tab != Tab::Cleanup {
+            self.selected.fill(false);
+        }
+        if self.active_tab != Tab::Devices {
+            self.remote = Default::default();
+        }
         let is_linked = !cfg.device_token.trim().is_empty();
 
         // Боковая панель в стиле референса
@@ -1508,6 +1566,7 @@ impl eframe::App for LuceApp {
             .show(ctx, |ui| {
                 let nav_group_1 = [
                     (Tab::Home, "Главная"),
+                    (Tab::Devices, "Мои устройства"),
                     (Tab::Notifications, "Уведомления"),
                     (Tab::Logs, "Журнал"),
                 ];
@@ -1604,25 +1663,6 @@ impl eframe::App for LuceApp {
                     {
                         self.show_bug_report = !self.show_bug_report;
                     }
-
-                    ui.add_space(6.0);
-
-                    let (tg_dot, tg_label) = if is_linked {
-                        (p.green, "Telegram подключён")
-                    } else if is_pairing {
-                        (p.amber, "Подключение...")
-                    } else {
-                        (p.gray_dot, "Telegram не подключён")
-                    };
-
-                    let tg_resp = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        ui.label(egui::RichText::new("●").size(9.0).color(tg_dot));
-                        ui.label(egui::RichText::new(tg_label).size(12.0).color(p.muted));
-                    });
-                    if tg_resp.response.interact(egui::Sense::click()).clicked() {
-                        self.active_tab = Tab::Notifications;
-                    }
                 });
             });
 
@@ -1645,7 +1685,8 @@ impl eframe::App for LuceApp {
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let is_refreshing_data = self.status.refresh_requested || self.status.refreshing;
+                            let is_refreshing_data =
+                                self.status.refresh_requested || self.status.refreshing;
                             let refresh_label = if is_refreshing_data {
                                 "Обновление..."
                             } else {
@@ -1653,10 +1694,7 @@ impl eframe::App for LuceApp {
                             };
                             if ui
                                 .add_enabled_ui(!is_refreshing_data, |ui| {
-                                    ui.add_sized(
-                                        [104.0, 30.0],
-                                        secondary_button(refresh_label, p),
-                                    )
+                                    ui.add_sized([104.0, 30.0], secondary_button(refresh_label, p))
                                 })
                                 .inner
                                 .clicked()
@@ -1671,215 +1709,150 @@ impl eframe::App for LuceApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            match dashboard(ui,p,&cfg,&self.status){
-                                Some(DashboardAction::Page(tab))=>self.active_tab=tab,
-                                Some(DashboardAction::Drivers)=>{self.driver_notice.clear();self.show_drivers=true;}
-                                None=>{}
+                            match dashboard(ui, p, &cfg, &self.status) {
+                                Some(DashboardAction::Page(tab)) => self.active_tab = tab,
+                                Some(DashboardAction::Drivers) => {
+                                    self.driver_notice.clear();
+                                    self.show_drivers = true;
+                                }
+                                None => {}
                             }
                             ui.add_space(12.0);
-                            // Нижняя карточка: ПОСЛЕДНИЕ СОБЫТИЯ
-                            card_frame(p).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new("ПОСЛЕДНИЕ СОБЫТИЯ")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(p.muted),
-                                );
-                                ui.add_space(10.0);
-
-                                let recent: Vec<&String> = self
-                                    .logs
-                                    .iter()
-                                    .rev()
-                                    .take(4)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect();
-
-                                if recent.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("Событий пока нет.")
-                                            .size(12.5)
-                                            .color(p.muted),
-                                    );
-                                } else {
-                                    for (idx, line) in recent.iter().enumerate() {
-                                        if idx > 0 {
-                                            ui.add_space(6.0);
-                                        }
-                                        let (time_tag, msg_text) = format_short_event_line(line);
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 10.0;
-                                            if !time_tag.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(time_tag)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(p.muted),
-                                                );
-                                            }
-                                            ui.add(egui::Label::new(egui::RichText::new(msg_text).size(12.5).color(p.text)).wrap());
-                                        });
-                                    }
-                                }
-                            });
+                            self.feed(ui, p);
                         });
                 }
 
+                Tab::Devices => self.devices_page(ui, p, &cfg),
                 Tab::Notifications => {
-                    ui.label(
-                        egui::RichText::new("Уведомления")
-                            .size(22.0)
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.add_space(16.0);
-
-                    card_frame(p).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("TELEGRAM И WINDOWS")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(p.muted),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let (sc, st_txt) = if is_linked {
-                                        (p.green, "TELEGRAM ПОДКЛЮЧЁН")
-                                    } else if is_pairing {
-                                        (p.amber, "ПОДКЛЮЧЕНИЕ...")
-                                    } else {
-                                        (p.red, "TELEGRAM ОТКЛЮЧЁН")
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(st_txt)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(sc),
-                                    );
-                                    ui.label(egui::RichText::new("●").size(10.0).color(sc));
-                                },
-                            );
-                        });
-
-                        ui.add_space(12.0);
-
-                        let win_test_label = if win_toast_recent {
-                            "Отправлено!"
-                        } else {
-                            "Тест уведомлений Windows"
-                        };
-
-                        if !is_linked {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Нажми «Подключить Telegram» — откроется бот, нажми там «Запустить» (Start), и всё настроится само.",
-                                )
-                                .color(p.muted),
-                            );
-                            ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let btn_text = if is_pairing {
-                                    "Ожидание Telegram..."
+                    ui.heading("Уведомления");
+                    ui.add_space(12.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("alerts")
+                        .show(ui, |ui| {
+                            section(ui, p, "TELEGRAM", |ui| {
+                                if !is_linked {
+                                    ui.label(egui::RichText::new("Нажми «Подключить Telegram» — откроется бот, нажми там «Запустить» (Start), и всё настроится само.").color(p.muted));
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let btn_text =
+                                            if is_pairing { "Ожидание Telegram..." } else { "Подключить Telegram" };
+                                        if ui
+                                            .add_enabled_ui(!is_pairing, |ui| {
+                                                ui.add_sized(
+                                                    [180.0, 32.0],
+                                                    primary_button(btn_text, p),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.start_pairing();
+                                        }
+                                    });
+                                    if !pairing_status.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(&pairing_status)
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        );
+                                    }
                                 } else {
-                                    "Подключить Telegram"
-                                };
-                                if ui
-                                    .add_enabled_ui(!is_pairing, |ui| {
-                                        ui.add_sized([180.0, 32.0], primary_button(btn_text, p))
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    self.start_pairing();
-                                }
+                                    ui.horizontal_wrapped(|ui| {
+                                        let tg_test_label = if is_sending_test {
+                                            "Отправка..."
+                                        } else {
+                                            "Тест Telegram"
+                                        };
+                                        if ui
+                                            .add_enabled_ui(!is_sending_test, |ui| {
+                                                ui.add_sized(
+                                                    [145.0, 32.0],
+                                                    primary_button(tg_test_label, p),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.send_telegram_test();
+                                        }
 
-                                if ui
-                                    .add_sized([200.0, 32.0], secondary_button(win_test_label, p))
-                                    .clicked()
-                                {
-                                    self.send_windows_test();
+                                        if ui
+                                            .add_sized([160.0, 32.0], danger_button("Отвязать Telegram"))
+                                            .clicked()
+                                        {
+                                            let (old_url, old_token) = {
+                                                let mut st = self.shared.lock().unwrap();
+                                                let u = st.config.server_url.clone();
+                                                let t = st.config.device_token.clone();
+                                                st.config.share = false;
+                                                st.config.device_token.clear();
+                                                st.config.chat_id.clear();
+                                                if let Err(e) =
+                                                    save_config(&self.config_path, &st.config)
+                                                {
+                                                    st.config = cfg.clone();
+                                                    crate::report_error(&e);
+                                                    return;
+                                                }
+                                                st.pairing_status.clear();
+                                                request_refresh(&self.status_path);
+                                                (u, t)
+                                            };
+                                            append_log(&self.log_path, "Привязка Telegram сброшена пользователем.");
+                                            let log_p = self.log_path.clone();
+                                            thread::spawn(move || {
+                                                send_unlink(&old_url, &old_token, &log_p);
+                                            });
+                                        }
+                                    });
                                 }
-                            });
-                            if !pairing_status.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(&pairing_status)
-                                        .size(12.0)
-                                        .color(p.muted),
+                                ui.colored_label(
+                                    if is_linked { p.green } else { p.red },
+                                    if is_linked { "●  Telegram подключён" } else { "●  Telegram не подключён" },
                                 );
-                            }
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                let tg_test_label = if is_sending_test {
-                                    "Отправка..."
-                                } else {
-                                    "Тест Telegram"
-                                };
-                                if ui
-                                    .add_enabled_ui(!is_sending_test, |ui| {
-                                        ui.add_sized(
-                                            [145.0, 32.0],
-                                            primary_button(tg_test_label, p),
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    self.send_telegram_test();
-                                }
-
-                                if ui
-                                    .add_sized([200.0, 32.0], secondary_button(win_test_label, p))
-                                    .clicked()
-                                {
-                                    self.send_windows_test();
-                                }
-
+                            });
+                            section(ui, p, "WINDOWS", |ui| {
                                 if ui
                                     .add_sized(
-                                        [160.0, 32.0],
-                                        danger_button("Отвязать Telegram"),
+                                        [216., 32.],
+                                        secondary_button(
+                                            if win_toast_recent {
+                                                "Отправлено!"
+                                            } else {
+                                                "Тест уведомлений Windows"
+                                            },
+                                            p,
+                                        ),
                                     )
                                     .clicked()
                                 {
-                                    let (old_url, old_token) = {
-                                        let mut st = self.shared.lock().unwrap();
-                                        let u = st.config.server_url.clone();
-                                        let t = st.config.device_token.clone();
-                                        st.config.device_token.clear();
-                                        st.config.chat_id.clear();
-                                        if let Err(e) = save_config(&self.config_path, &st.config) {
-                                            st.config = cfg.clone();
-                                            crate::report_error(&e);
-                                            return;
-                                        }
-                                        st.pairing_status.clear();
-                                        request_refresh(&self.status_path);
-                                        (u, t)
-                                    };
-                                    append_log(
-                                        &self.log_path,
-                                        "Привязка Telegram сброшена пользователем.",
-                                    );
-                                    let log_p = self.log_path.clone();
-                                    thread::spawn(move || {
-                                        send_unlink(&old_url, &old_token, &log_p);
+                                    self.send_windows_test();
+                                }
+                            });
+                            section(ui, p, "ПОСЛЕДНИЕ ОТПРАВКИ В TELEGRAM", |ui| {
+                                if self.status.history.telegram.is_empty() {
+                                    ui.colored_label(p.muted, "С этого ПК пока ничего не отправлено.");
+                                }
+                                for (i, e) in
+                                    self.status.history.telegram.iter().take(3).enumerate()
+                                {
+                                    egui::CollapsingHeader::new(format!(
+                                        "{}    {}",
+                                        stamp(e.at),
+                                        e.text.lines().next().unwrap_or_default()
+                                    ))
+                                    .id_salt(("tg", i))
+                                    .show(ui, |ui| {
+                                        ui.label(&e.text);
                                     });
                                 }
                             });
-                        }
-                    });
+                        });
                 }
-
-                Tab::Disks => self.disks_page(ui,p),
-                Tab::Cleanup => self.cleanup_page(ui,p,active_cleanup,cleanup_result),
-                Tab::Timer => self.timer_page(ui,p),
+                Tab::Disks => self.disks_page(ui, p),
+                Tab::Cleanup => self.cleanup_page(ui, p, active_cleanup, cleanup_result),
+                Tab::Timer => self.timer_page(ui, p),
 
                 Tab::Logs => {
                     ui.horizontal(|ui| {
@@ -1892,10 +1865,7 @@ impl eframe::App for LuceApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_sized(
-                                    [180.0, 28.0],
-                                    secondary_button("Очистить логи и ошибки", p),
-                                )
+                                .add_sized([180.0, 28.0], secondary_button("Очистить логи и ошибки", p))
                                 .clicked()
                             {
                                 self.clear_logs_and_errors();
@@ -1904,10 +1874,7 @@ impl eframe::App for LuceApp {
                             ui.add_space(6.0);
 
                             if ui
-                                .add_sized(
-                                    [205.0, 28.0],
-                                    primary_button("Сохранить в .txt на Рабочий стол", p),
-                                )
+                                .add_sized([205.0, 28.0], primary_button("Сохранить в .txt на Рабочий стол", p))
                                 .clicked()
                             {
                                 self.save_logs_to_desktop();
@@ -1946,370 +1913,14 @@ impl eframe::App for LuceApp {
                 }
 
                 Tab::Settings => {
-                    self.settings_header(ui,ctx,p,&cfg);
-                    ui.add_space(14.0);
-
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                card_frame(p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new("ОСНОВНЫЕ ПАРАМЕТРЫ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.muted),
-                                    );
-                                    ui.add_space(10.0);
-
-                                    egui::Grid::new("settings_grid")
-                                        .num_columns(2)
-                                        .spacing([20.0, 8.0])
-                                        .show(ui, |ui| {
-                                            ui.label("Имя компьютера:");
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.edit_device_name,
-                                                )
-                                                .desired_width(290.0),
-                                            );
-                                            ui.end_row();
-
-                                            ui.label("Проверка связи (мин):");
-                                            number_input_with_arrows(
-                                                ui,
-                                                &mut self.edit_heartbeat_str,
-                                                1,
-                                                1440,
-                                                5,
-                                            );
-                                            ui.end_row();
-
-                                            ui.label("Поиск критических ошибок (сек):");
-                                            number_input_with_arrows(
-                                                ui,
-                                                &mut self.edit_sentinel_str,
-                                                15,
-                                                3600,
-                                                15,
-                                            );
-                                            ui.end_row();
-                                        });
-
-                                    ui.add_space(10.0);
-
-                                    visible_checkbox(ui,
-                                        &mut self.edit_silent_mode,
-                                        "Тихий режим (без уведомлений о пропаже связи)",
-                                    );
-
-                                    let prev_autostart = self.autostart_enabled;
-                                    visible_checkbox(ui,
-                                        &mut self.autostart_enabled,
-                                        "Запускать Luce Core вместе с Windows (тихо в трей)",
-                                    );
-                                    if self.autostart_enabled != prev_autostart {
-                                        match autostart::set_enabled(self.autostart_enabled) {
-                                            Ok(_) => {
-                                                let msg = if self.autostart_enabled {
-                                                    "Автозапуск с Windows включён."
-                                                } else {
-                                                    "Автозапуск с Windows выключен."
-                                                };
-                                                self.settings_notice = msg.to_string();
-                                                append_log(&self.log_path, msg);
-                                            }
-                                            Err(e) => {
-                                                self.autostart_enabled = prev_autostart;
-                                                self.settings_notice = e;
-                                            }
-                                        }
-                                    }
-
-                                    self.update_controls(ui,p,is_checking_updates,update_check_notice.as_deref());
-                                });
-
-                                ui.add_space(10.0);
-
-                                card_frame(p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new("ПРОВЕРКА ОБНОВЛЕНИЙ ДРАЙВЕРОВ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.muted),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Обнаружено на ПК: {}",
-                                            self.status.detected_drivers
-                                        ))
-                                        .size(12.0)
-                                        .color(p.muted),
-                                    );
-                                    ui.add_space(8.0);
-                                    egui::Grid::new("drivers_checks_grid")
-                                        .num_columns(2)
-                                        .spacing([28.0, 6.0])
-                                        .show(ui, |ui| {
-                                            visible_checkbox(ui,
-                                                &mut self.edit_track_nv_gpu,
-                                                "NVIDIA видеодрайвер",
-                                            );
-                                            visible_checkbox(ui,
-                                                &mut self.edit_track_intel_chip,
-                                                "Intel чипсет драйвер",
-                                            );
-                                            ui.end_row();
-                                            visible_checkbox(ui,
-                                                &mut self.edit_track_amd_gpu,
-                                                "AMD видеодрайвер",
-                                            );
-                                            visible_checkbox(ui,
-                                                &mut self.edit_track_amd_chip,
-                                                "AMD чипсет драйвер",
-                                            );
-                                            ui.end_row();
-                                        });
-                                    ui.add_space(8.0);
-                                    visible_checkbox(ui,
-                                        &mut self.edit_driver_delay_3d,
-                                        "Отложить на 3 дня после выхода (проверка на хотфиксы)",
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Куда присылать:")
-                                                .color(p.muted),
-                                        );
-                                        visible_checkbox(ui,
-                                            &mut self.edit_driver_win,
-                                            "Уведомление Windows",
-                                        );
-                                        visible_checkbox(ui, &mut self.edit_driver_tg, "Telegram бот");
-                                    });
-                                });
-
-                                ui.add_space(10.0);
-
-                                card_frame(p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new("НАКОПИВШАЯСЯ УСТАЛОСТЬ WINDOWS")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.muted),
-                                    );
-                                    ui.add_space(8.0);
-                                    visible_checkbox(ui,
-                                        &mut self.edit_uptime_enabled,
-                                        "Напоминать о перезагрузке при долгой работе без рестарта",
-                                    );
-                                    if self.edit_uptime_enabled {
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                "Напоминать, если без перезагрузки больше (дней):",
-                                            );
-                                            number_input_with_arrows(
-                                                ui,
-                                                &mut self.edit_uptime_days_str,
-                                                1,
-                                                60,
-                                                1,
-                                            );
-                                        });
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Куда присылать:")
-                                                    .color(p.muted),
-                                            );
-                                            visible_checkbox(ui,
-                                                &mut self.edit_uptime_win,
-                                                "Уведомление Windows",
-                                            );
-                                            visible_checkbox(ui, &mut self.edit_uptime_tg, "Telegram бот");
-                                        });
-                                    }
-                                });
-
-                                ui.add_space(10.0);
-
-                                card_frame(p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new("КОНТРОЛЬ БЭКАПОВ (AOMEI BACKUPPER)")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.muted),
-                                    );
-                                    ui.add_space(8.0);
-                                    visible_checkbox(ui,
-                                        &mut self.edit_aomei_enabled,
-                                        "Следить за папкой резервных копий AOMEI (.adi / .afi)",
-                                    );
-                                    if self.edit_aomei_enabled {
-                                        ui.add_space(8.0);
-                                        egui::Grid::new("aomei_grid")
-                                            .num_columns(2)
-                                            .spacing([20.0, 10.0])
-                                            .show(ui, |ui| {
-                                                ui.label("Папка с бэкапами:");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.edit_aomei_dir,
-                                                        )
-                                                        .hint_text("Не выбрана")
-                                                        .desired_width(220.0),
-                                                    );
-                                                    if ui
-                                                        .add_sized(
-                                                            [120.0, 24.0],
-                                                            secondary_button("Выбрать папку...", p),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        if let Some(folder) =
-                                                            rfd::FileDialog::new().pick_folder()
-                                                        {
-                                                            self.edit_aomei_dir = folder
-                                                                .to_string_lossy()
-                                                                .to_string();
-                                                        }
-                                                    }
-                                                });
-                                                ui.end_row();
-                                                ui.label("Напоминать, если нет копии (дней):");
-                                                number_input_with_arrows(
-                                                    ui,
-                                                    &mut self.edit_aomei_days_str,
-                                                    1,
-                                                    90,
-                                                    1,
-                                                );
-                                                ui.end_row();
-                                            });
-                                    }
-                                });
-
-                                ui.add_space(12.0);
-
-                                self.json_panel(ui,ctx,p);
-                                ui.add_space(12.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .add_sized(
-                                            [165.0, 32.0],
-                                            primary_button("Сохранить настройки", p),
-                                        )
-                                        .clicked()
-                                    {
-                                        let clean_name = self.edit_device_name.trim().to_string();
-                                        let hb_val = self
-                                            .edit_heartbeat_str
-                                            .parse::<u64>()
-                                            .unwrap_or(60)
-                                            .clamp(1, 1440);
-                                        let sent_val = self
-                                            .edit_sentinel_str
-                                            .parse::<u64>()
-                                            .unwrap_or(60)
-                                            .clamp(15, 3600);
-                                        let days_val = self
-                                            .edit_aomei_days_str
-                                            .parse::<u64>()
-                                            .unwrap_or(7)
-                                            .clamp(1, 90);
-                                        let uptime_days_val = self
-                                            .edit_uptime_days_str
-                                            .parse::<u64>()
-                                            .unwrap_or(10)
-                                            .clamp(1, 60);
-
-                                        self.edit_heartbeat_str = hb_val.to_string();
-                                        self.edit_sentinel_str = sent_val.to_string();
-                                        self.edit_aomei_days_str = days_val.to_string();
-                                        self.edit_uptime_days_str = uptime_days_val.to_string();
-
-                                        if !clean_name.is_empty() {
-                                            let cfg_to_sync = {
-                                                let mut st = self.shared.lock().unwrap();
-                                                let previous = st.config.clone();
-                                                st.config.device_name = clean_name;
-                                                st.config.heartbeat_interval_minutes = hb_val;
-                                                st.config.sentinel_check_seconds = sent_val;
-                                                st.config.offline_alerts_enabled =
-                                                    !self.edit_silent_mode;
-                                                st.config.check_updates_enabled =
-                                                    self.edit_check_updates;
-
-                                                st.config.uptime_alert_enabled =
-                                                    self.edit_uptime_enabled;
-                                                st.config.uptime_max_days = uptime_days_val;
-                                                st.config.uptime_notify_windows =
-                                                    self.edit_uptime_win;
-                                                st.config.uptime_notify_telegram =
-                                                    self.edit_uptime_tg;
-
-                                                st.config.track_nvidia_gpu = self.edit_track_nv_gpu;
-                                                st.config.track_amd_gpu = self.edit_track_amd_gpu;
-                                                st.config.track_intel_chipset =
-                                                    self.edit_track_intel_chip;
-                                                st.config.track_amd_chipset =
-                                                    self.edit_track_amd_chip;
-                                                st.config.driver_delay_3_days =
-                                                    self.edit_driver_delay_3d;
-                                                st.config.driver_notify_windows =
-                                                    self.edit_driver_win;
-                                                st.config.driver_notify_telegram =
-                                                    self.edit_driver_tg;
-
-                                                st.config.aomei_enabled = self.edit_aomei_enabled;
-                                                st.config.aomei_backup_dir =
-                                                    self.edit_aomei_dir.trim().to_string();
-                                                st.config.aomei_max_age_days = days_val;
-
-                                                match save_config(&self.config_path, &st.config) {
-                                                    Ok(_) => {
-                                                        self.settings_notice =
-                                                            "Настройки сохранены".to_string();
-                                                        append_log(
-                                                            &self.log_path,
-                                                            "Настройки обновлены через интерфейс.",
-                                                        );
-                                                        Some(st.config.clone())
-                                                    }
-                                                    Err(e) => {
-                                                        st.config = previous;
-                                                        self.settings_notice =
-                                                            format!("Ошибка сохранения: {}", e);
-                                                        None
-                                                    }
-                                                }
-                                            };
-
-                                            if cfg_to_sync.is_some() {
-                                                request_refresh(&self.status_path);
-                                            }
-                                        } else {
-                                            self.settings_notice = "Введите имя ПК".into();
-                                        }
-                                    }
-
-                                    if !self.settings_notice.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&self.settings_notice)
-                                                .size(12.0)
-                                                .color(p.green),
-                                        );
-                                    }
-                                });
-                            });
-                        });
+                    self.settings_header(ui, ctx, p, &cfg);
+                    self.settings(
+                        ui,
+                        ctx,
+                        p,
+                        is_checking_updates,
+                        update_check_notice.as_deref(),
+                    );
                 }
             });
 
@@ -2346,13 +1957,7 @@ impl eframe::App for LuceApp {
                                 });
                         } else {
                             ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Рекомендуется обновиться для получения новых функций и исправлений.",
-                                )
-                                .size(12.0)
-                                .color(p.muted),
-                            );
+                            ui.label(egui::RichText::new("Рекомендуется обновиться для получения новых функций и исправлений.").size(12.0).color(p.muted));
                         }
 
                         ui.add_space(12.0);
@@ -2393,12 +1998,7 @@ impl eframe::App for LuceApp {
                 .fixed_size([360.0, 210.0])
                 .show(ctx, |ui| {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Нашли ошибку или есть предложение по Luce Core? Свяжитесь с разработчиком:",
-                        )
-                        .color(p.muted),
-                    );
+                    ui.label(egui::RichText::new("Нашли ошибку или есть предложение по Luce Core? Свяжитесь с разработчиком:").color(p.muted));
                     ui.add_space(14.0);
 
                     if ui
@@ -2426,10 +2026,7 @@ impl eframe::App for LuceApp {
                     ui.add_space(8.0);
 
                     if ui
-                        .add_sized(
-                            [ui.available_width(), 34.0],
-                            secondary_button("Почта: a.galimov901@gmail.com", p),
-                        )
+                        .add_sized([ui.available_width(), 34.0], secondary_button("Почта: a.galimov901@gmail.com", p))
                         .clicked()
                     {
                         open_url(
@@ -2538,7 +2135,7 @@ pub fn run_ui(exit: Option<crate::exit_signal::ExitSignal>) -> eframe::Result<()
                         }
                     })?;
             }
-            Ok(Box::new(LuceApp::new(cc, cfg)))
+            Ok(Box::new(LuceApp::new(&cc.egui_ctx, cfg)))
         }),
     )
 }
@@ -2650,79 +2247,7 @@ impl LuceApp {
     }
 }
 
-impl LuceApp {
-    fn cleanup_page(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: Palette,
-        active_cleanup: Option<CleanupKind>,
-        cleanup_result: Option<(String, bool)>,
-    ) {
-        ui.label(
-            egui::RichText::new("Очистка")
-                .size(22.0)
-                .strong()
-                .color(p.text),
-        );
-        ui.add_space(16.0);
-
-        egui::ScrollArea::vertical().id_salt("cleanup_scroll").show(ui,|ui|{
-                        let busy=active_cleanup.is_some();
-                        card_frame(p).show(ui,|ui|{
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui|{
-                                let label=if active_cleanup==Some(CleanupKind::Scan){"Поиск файлов…"}else{"Оценить объём"};
-                                if ui.add_enabled(!busy,secondary_button(label,p).min_size(egui::vec2(130.0,30.0))).clicked(){
-                                    self.selected.fill(false);
-                                    self.trigger_cleanup(CleanupKind::Scan);
-                                }
-                                ui.colored_label(p.muted,"Только файлы старше 7 дней");
-                            });
-                            ui.add_space(6.0);
-                            let preview=self.shared.lock().unwrap().scan.as_ref().map(|s|(s.sizes,s.skipped));
-                            if let Some((sizes,skipped))=preview{
-                                for (i,name) in CATEGORIES.iter().enumerate(){
-                                    ui.separator();
-                                    ui.horizontal(|ui|{
-                                        ui.add_enabled_ui(!busy && sizes[i]>0,|ui|{visible_checkbox(ui,&mut self.selected[i],name);});
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                            ui.colored_label(if sizes[i]>0{p.text}else{p.muted},format_bytes(sizes[i]));
-                                        });
-                                    });
-                                }
-                                if skipped>0{ui.colored_label(p.amber,format!("Не удалось проверить объектов: {skipped}"));}
-                                let bytes=self.shared.lock().unwrap().scan.as_ref().map_or(0,|s|s.selected_bytes(self.selected));
-                                ui.add_space(10.0);
-                                let label=if matches!(active_cleanup,Some(CleanupKind::Cache(_))){"Удаление…".to_string()}else{format!("Удалить выбранное · {}",format_bytes(bytes))};
-                                if ui.add_enabled(!busy && bytes>0,primary_button(&label,p).min_size(egui::vec2(190.0,32.0))).clicked(){
-                                    let confirmed=rfd::MessageDialog::new().set_title("Подтвердите очистку")
-                                        .set_description(format!("Удалить выбранные файлы без корзины? Объём до {}. Изменённые и недоступные файлы будут пропущены.",format_bytes(bytes)))
-                                        .set_buttons(rfd::MessageButtons::YesNo).show();
-                                    if confirmed==rfd::MessageDialogResult::Yes{self.trigger_cleanup(CleanupKind::Cache(self.selected));}
-                                }
-                            }else{
-                                ui.label(if matches!(active_cleanup,Some(CleanupKind::Cache(_))){"Очистка выбранных файлов…"}else{"Проверьте временные файлы, дампы сбоев, эскизы, шейдеры и веб-кэш Chrome и Edge. После оценки выберите категории для удаления."});
-                            }
-                            ui.add_space(6.0);
-                            ui.colored_label(p.muted,"Перед очисткой закройте браузеры и игры.");
-                            egui::Frame::none().fill(p.red.gamma_multiply(0.09)).rounding(6.0).inner_margin(10.0).show(ui,|ui|{
-                                ui.label(egui::RichText::new("После удаления кэша некоторые игры будут заново компилировать шейдеры. Первый запуск может занять больше времени.").strong().color(p.red));
-                            });
-                            if let Some((ref message,ok))=cleanup_result{ui.colored_label(if ok{p.green}else{p.amber},message);}
-                        });
-                        ui.add_space(10.0);
-                        card_frame(p).show(ui,|ui|{
-                            ui.set_width(ui.available_width());
-                            ui.colored_label(p.muted,"СРЕДСТВА WINDOWS");
-                            ui.label("В разделе «Временные файлы» можно проверить старые обновления и предыдущие установки Windows.");ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui|{
-                                if ui.add_enabled(!busy,secondary_button("Хранилище Windows",p).min_size(egui::vec2(158.0,30.0))).clicked(){self.trigger_cleanup(CleanupKind::WindowsUpdate);}
-                                if ui.add_enabled(!busy,secondary_button("Очистить корзину…",p).min_size(egui::vec2(154.0,30.0))).clicked(){self.trigger_cleanup(CleanupKind::RecycleBin);}
-                            });
-                        });
-                    });
-    }
-}
+impl LuceApp {}
 
 impl LuceApp {
     fn settings_header(
@@ -2959,21 +2484,31 @@ impl LuceApp {
     }
 
     fn json_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
-        card_frame(p).show(ui,|ui|{
+        card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui|{
-                let width=(ui.available_width()-168.0).max(180.0);
-                ui.vertical(|ui|{
+            ui.horizontal_top(|ui| {
+                let width = (ui.available_width() - 168.0).max(180.0);
+                ui.vertical(|ui| {
                     ui.set_width(width);
-                    ui.colored_label(p.muted,"ПЕРЕНОС НАСТРОЕК");
+                    ui.colored_label(p.muted, "ПЕРЕНОС НАСТРОЕК");
                     ui.add_space(5.0);
                     ui.label("JSON — текстовый формат для хранения настроек. Экспорт сохраняет их в файл, а импорт применяет настройки из файла сразу.");
-                    ui.colored_label(p.muted,"Привязка Telegram остаётся на этом компьютере.");
+                    ui.colored_label(p.muted, "Привязка Telegram остаётся на этом компьютере.");
                 });
-                ui.vertical(|ui|{
-                    if ui.add_sized([150.0,32.0],secondary_button("Экспорт JSON",p)).clicked(){self.export_config_dialog();}
+                ui.vertical(|ui| {
+                    if ui
+                        .add_sized([150.0, 32.0], secondary_button("Экспорт JSON", p))
+                        .clicked()
+                    {
+                        self.export_config_dialog();
+                    }
                     ui.add_space(4.0);
-                    if ui.add_sized([150.0,32.0],secondary_button("Импорт JSON",p)).clicked(){self.import_config_dialog(ctx);}
+                    if ui
+                        .add_sized([150.0, 32.0], secondary_button("Импорт JSON", p))
+                        .clicked()
+                    {
+                        self.import_config_dialog(ctx);
+                    }
                 });
             });
         });
@@ -3044,5 +2579,67 @@ mod tests {
         assert!(!driver_summary(&st).1);
         st.driver_updates.push("NVIDIA 1 → 2".into());
         assert_eq!(driver_summary(&st), ("Доступно обновление", true));
+    }
+}
+#[test]
+fn both_themes_render_all_pages() {
+    for light in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = LuceApp::new(
+            &ctx,
+            Config {
+                light_theme: light,
+                check_updates_enabled: false,
+                ..Default::default()
+            },
+        );
+        app.weekly = true;
+        app.edit_uptime_enabled = true;
+        app.edit_aomei_enabled = true;
+        let mut scan = Scan::default();
+        scan.sizes.fill(1234567890);
+        app.shared.lock().unwrap().scan = Some(scan);
+        for (tab, section) in [
+            (Tab::Home, 0),
+            (Tab::Notifications, 0),
+            (Tab::Timer, 0),
+            (Tab::Devices, 0),
+            (Tab::Logs, 0),
+            (Tab::Disks, 0),
+            (Tab::Settings, 0),
+            (Tab::Settings, 1),
+            (Tab::Settings, 2),
+            (Tab::Settings, 3),
+            (Tab::Cleanup, 0),
+        ] {
+            app.active_tab = tab;
+            app.section = section;
+            app.selected[3] = true;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080., 750.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input.clone(), |ctx| app.draw(ctx));
+            let out = ctx.run(input, |ctx| app.draw(ctx));
+            let mut found = false;
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let label = t.galley.text();
+                    if label.starts_with("Удалить выбранное") || label == "Сохранить настройки"
+                    {
+                        found = true;
+                        let rect = t.visual_bounding_rect();
+                        assert!((rect.center().x - 638.).abs() < 20., "{label} {rect:?}");
+                        assert!(shape.clip_rect.contains_rect(rect), "{label} {rect:?}");
+                    }
+                }
+            }
+            if matches!(tab, Tab::Settings | Tab::Cleanup) {
+                assert!(found, "section {section}");
+            }
+        }
     }
 }

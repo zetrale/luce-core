@@ -24,12 +24,14 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub const CATEGORIES: [&str; 5] = [
+pub const CATEGORIES: [&str; 7] = [
     "Временные файлы (.tmp и .temp)",
     "Дампы сбоев приложений",
     "Эскизы и значки Проводника",
     "Шейдеры DirectX, NVIDIA и AMD",
     "Веб-кэш Chrome и Edge",
+    "Загрузки NVIDIA App",
+    "Установщики AMD",
 ];
 pub type Selection = [bool; CATEGORIES.len()];
 
@@ -37,6 +39,7 @@ struct Candidate {
     path: std::path::PathBuf,
     size: u64,
     modified: SystemTime,
+    created: u64,
     category: usize,
 }
 
@@ -45,6 +48,7 @@ pub struct Scan {
     files: Vec<Candidate>,
     pub sizes: [u64; CATEGORIES.len()],
     pub skipped: usize,
+    pub reasons: [Option<&'static str>; 7],
 }
 
 fn ordinary(meta: &fs::Metadata) -> bool {
@@ -62,16 +66,33 @@ fn allowed(category: usize, name: &str) -> bool {
     match category {
         0 => name.ends_with(".tmp") || name.ends_with(".temp"),
         3 => true,
+        5 => ![".part", ".tmp", ".download", ".partial"]
+            .iter()
+            .any(|x| name.ends_with(x)),
+        6 => name.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext,
+                "msi" | "cab" | "exe" | "7z" | "zip" | "dll" | "sys" | "cat" | "inf" | "bin"
+            )
+        }),
         1 => name.ends_with(".dmp"),
         2 => {
             name.ends_with(".db")
                 && (name.starts_with("thumbcache_") || name.starts_with("iconcache_"))
         }
-        4 => name.split_once('_').is_some_and(|(key, suffix)| {
-            key.len() == 16
-                && key.bytes().all(|c| c.is_ascii_hexdigit())
-                && matches!(suffix, "0" | "1" | "s")
-        }),
+        4 => {
+            matches!(
+                name,
+                "index" | "data_0" | "data_1" | "data_2" | "data_3" | "the-real-index"
+            ) || name
+                .strip_prefix("f_")
+                .is_some_and(|k| k.len() == 6 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                || name.split_once('_').is_some_and(|(key, suffix)| {
+                    key.len() == 16
+                        && key.bytes().all(|c| c.is_ascii_hexdigit())
+                        && matches!(suffix, "0" | "1" | "s")
+                })
+        }
         _ => false,
     }
 }
@@ -101,7 +122,7 @@ impl Scan {
                 if !ordinary(&meta) {
                     continue;
                 }
-                if meta.is_dir() && matches!(category, 0 | 3) {
+                if meta.is_dir() && matches!(category, 0 | 3 | 5 | 6) {
                     pending.push(entry.path());
                     continue;
                 }
@@ -117,13 +138,13 @@ impl Scan {
                 let Ok(modified) = meta.modified() else {
                     continue;
                 };
-                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(7 * 86400)
-                {
+                if now.duration_since(modified).unwrap_or_default() < min_age(category) {
                     continue;
                 }
                 self.sizes[category] = self.sizes[category].saturating_add(meta.len());
                 self.files.push(Candidate {
                     path: entry.path(),
+                    created: meta.creation_time(),
                     size: meta.len(),
                     modified,
                     category,
@@ -139,20 +160,18 @@ impl Scan {
             .fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes))
     }
     fn remove_selected(self, selected: Selection) -> (u64, usize, usize) {
+        let mut running = processes();
+        let mut checked = std::time::Instant::now();
         let (mut bytes, mut removed, mut skipped) = (0u64, 0, 0);
         for file in self.files {
             if !selected[file.category] {
                 continue;
             }
-            if file.path.parent().is_some_and(safe_directory)
-                && fs::symlink_metadata(&file.path).is_ok_and(|m| {
-                    m.is_file()
-                        && ordinary(&m)
-                        && m.len() == file.size
-                        && m.modified().ok() == Some(file.modified)
-                })
-                && fs::remove_file(&file.path).is_ok()
-            {
+            if checked.elapsed() >= Duration::from_millis(300) {
+                running = processes();
+                checked = std::time::Instant::now();
+            }
+            if !blocked(&running, file.category, &file.path) && remove_verified(&file) {
                 bytes = bytes.saturating_add(file.size);
                 removed += 1;
             } else {
@@ -190,8 +209,13 @@ pub fn scan_cache() -> Result<Scan, String> {
     ] {
         scan.collect(&local.join(dir), 3, now);
     }
+    let running = processes();
     for browser in [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data"] {
         let base = local.join(browser);
+        if blocked(&running, 4, &base) {
+            scan.reasons[4] = Some("Закройте браузер и фоновые процессы");
+            continue;
+        }
         if !safe_directory(&base) {
             continue;
         }
@@ -206,7 +230,56 @@ pub fn scan_cache() -> Result<Scan, String> {
                     .strip_prefix("Profile ")
                     .is_some_and(|n| n.parse::<u32>().is_ok())
             {
-                scan.collect(&profile.path().join(r"Cache\Cache_Data"), 4, now);
+                for dir in [r"Cache", r"Cache\Cache_Data", r"Cache\Cache_Data\index-dir"] {
+                    scan.collect(&profile.path().join(dir), 4, now);
+                }
+            }
+        }
+    }
+    let nv =
+        Path::new(r"C:\ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts");
+    if !blocked(&running, 5, nv) {
+        scan.collect(nv, 5, now);
+    } else {
+        scan.reasons[5] = Some("NVIDIA App или установка активна");
+    }
+    if blocked(&running, 6, nv) {
+        scan.reasons[6] = Some("Возможна активная установка");
+    } else {
+        scan.reasons[6] = Some("Нет подтверждённых остатков");
+        let log = Path::new(r"C:\Program Files\AMD\CIM\Log\Install.log");
+        if let Ok(data) = fs::read(log) {
+            let raw = String::from_utf8_lossy(&data)
+                .replace('\0', "")
+                .to_ascii_lowercase();
+            let end = raw.rfind("install has completed").unwrap_or(0);
+            let cutoff = fs::metadata(log)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            for root in [
+                r"c:\amd\amdsoftwareinstaller",
+                r"c:\amd\amdsoftwareinstaller_amdinstallmanager",
+                r"c:\amd\amdsoftwareinstaller_dime_chipset",
+                r"c:\amd\amd-software-installer",
+            ] {
+                if raw.rfind(&format!("{root}\\")).is_some_and(|i| i < end) {
+                    let mut part = Scan::default();
+                    part.collect(Path::new(root), 6, now);
+                    scan.skipped += part.skipped;
+                    for f in part.files {
+                        if f.modified <= cutoff
+                            && f.path.components().all(|c| {
+                                !c.as_os_str()
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .contains("backup")
+                            })
+                        {
+                            scan.sizes[6] += f.size;
+                            scan.files.push(f)
+                        }
+                    }
+                }
             }
         }
     }
@@ -260,14 +333,7 @@ pub fn run_recycle_bin_cleanup(log_path: &Path) -> String {
             0
         };
 
-        if query_hr == 0 && items_before == 0 && bytes_before == 0 {
-            let msg = format!("Корзина уже пуста ({})", time_str);
-            append_log(log_path, &format!("Очистка корзины: {}", msg));
-            return msg;
-        }
-
-        // Сохраняем системное подтверждение удаления.
-        let flags = 0;
+        let flags = windows_sys::Win32::UI::Shell::SHERB_NOCONFIRMATION;
         let empty_hr = unsafe { SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), flags) };
 
         let mut after_info = SHQUERYRBINFO {
@@ -317,7 +383,7 @@ mod tests {
         assert!(scan.files.is_empty());
         scan.collect(&root, 2, SystemTime::now() + Duration::from_secs(8 * 86400));
         assert!(allowed.exists());
-        assert_eq!(scan.remove_selected([true; 5]), (3, 1, 0));
+        assert_eq!(scan.remove_selected([true; 7]), (3, 1, 0));
         assert!(!allowed.exists());
         assert!(other.exists() && nested.exists());
         fs::remove_file(other).unwrap();
@@ -328,18 +394,32 @@ mod tests {
 }
 
 #[test]
-fn only_simple_http_cache_entries() {
+fn both_cache_formats() {
+    for n in ["index", "data_0", "data_3", "f_01abcd"] {
+        assert!(allowed(4, n))
+    }
     assert!(allowed(4, "1234567890abcdef_0"));
     for file in [
         "Cookies",
         "Login Data",
-        "index",
-        "data_0",
+        "data_4",
         "1234567890abcdef_0.txt",
         "History",
     ] {
         assert!(!allowed(4, file))
     }
+}
+#[test]
+fn age_and_browser_guards() {
+    assert_eq!(min_age(1).as_secs(), 86400);
+    assert_eq!(min_age(4), Duration::ZERO);
+    let active = Some(vec!["chrome.exe".to_string(), "setup.exe".to_string()]);
+    let path = Path::new(r"C:\Google\Chrome\User Data");
+    assert!(blocked(&active, 4, path));
+    assert!(!blocked(&active, 4, Path::new(r"C:\Microsoft\Edge")));
+    assert!(blocked(&active, 5, path) && blocked(&active, 6, path));
+    assert!(!allowed(5, "update.part"));
+    assert!(!allowed(6, "backup.adi"));
 }
 #[test]
 fn changed_and_unselected_files_survive() {
@@ -350,12 +430,166 @@ fn changed_and_unselected_files_survive() {
     let mut scan = Scan::default();
     let now = SystemTime::now() + Duration::from_secs(8 * 86400);
     scan.collect(&root, 1, now);
-    assert_eq!(scan.remove_selected([false; 5]), (0, 0, 0));
+    assert_eq!(scan.remove_selected([false; 7]), (0, 0, 0));
     let mut scan = Scan::default();
     scan.collect(&root, 1, now);
     fs::write(&path, b"changed").unwrap();
-    assert_eq!(scan.remove_selected([true; 5]), (0, 0, 1));
+    assert_eq!(scan.remove_selected([true; 7]), (0, 0, 1));
     assert_eq!(fs::read(&path).unwrap(), b"changed");
-    fs::remove_file(path).unwrap();
+    let mut final_scan = Scan::default();
+    final_scan.collect(&root, 1, now);
+    assert_eq!(final_scan.remove_selected([true; 7]).1, 1);
+    assert!(!path.exists());
     fs::remove_dir(root).unwrap();
+}
+
+fn min_age(category: usize) -> Duration {
+    Duration::from_secs(match category {
+        1 => 86400,
+        4 => 0,
+        _ => 7 * 86400,
+    })
+}
+fn processes() -> Option<Vec<String>> {
+    use windows_sys::Win32::{Foundation::*, System::Diagnostics::ToolHelp::*};
+    unsafe {
+        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of_val(&e) as _;
+        let mut list = Vec::new();
+        let mut ok = Process32FirstW(h, &mut e);
+        while ok != 0 {
+            let len = e
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(e.szExeFile.len());
+            list.push(String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase());
+            ok = Process32NextW(h, &mut e);
+        }
+        CloseHandle(h);
+        (!list.is_empty()).then_some(list)
+    }
+}
+fn blocked(list: &Option<Vec<String>>, cat: usize, path: &Path) -> bool {
+    if cat < 4 {
+        return false;
+    }
+    let Some(list) = list else { return true };
+    list.iter().any(|n| match cat {
+        4 => {
+            n == if path.components().any(|c| c.as_os_str() == "Chrome") {
+                "chrome.exe"
+            } else {
+                "msedge.exe"
+            }
+        }
+        5 => {
+            matches!(
+                n.as_str(),
+                "nvidia app.exe"
+                    | "nvidia overlay.exe"
+                    | "nvupdate.exe"
+                    | "nvupdt.exe"
+                    | "setup.exe"
+                    | "nvidia updater.exe"
+                    | "nvidia web helper.exe"
+                    | "msiexec.exe"
+            ) || n.contains("nvinstall")
+        }
+        _ => n.contains("install") || n.contains("setup") || n == "msiexec.exe" || n == "dime.exe",
+    })
+}
+fn remove_verified(f: &Candidate) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    if !f.path.parent().is_some_and(safe_directory) {
+        return false;
+    }
+    let Ok(h) = fs::OpenOptions::new()
+        .access_mode(0x10000 | FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&f.path)
+    else {
+        return false;
+    };
+    if !h.metadata().is_ok_and(|m| {
+        m.is_file()
+            && ordinary(&m)
+            && m.creation_time() == f.created
+            && m.len() == f.size
+            && m.modified().ok() == Some(f.modified)
+    }) {
+        return false;
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(
+            h.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&info) as _,
+        ) != 0
+    }
+}
+fn dism_parameters(deep: bool) -> &'static str {
+    if deep {
+        "/Online /Cleanup-Image /StartComponentCleanup /ResetBase /NoRestart"
+    } else {
+        "/Online /Cleanup-Image /StartComponentCleanup /NoRestart"
+    }
+}
+#[test]
+fn reset_base_only_in_deep_mode() {
+    assert!(!dism_parameters(false).contains("ResetBase"));
+    assert!(dism_parameters(true).contains("ResetBase"));
+    assert!(dism_parameters(true).ends_with("/NoRestart"));
+}
+fn run_dism(deep: bool) -> Option<u32> {
+    use windows_sys::Win32::{
+        Foundation::*,
+        System::{SystemInformation::GetSystemDirectoryW, Threading::*},
+        UI::Shell::*,
+    };
+    let mut path = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 || len >= path.len() {
+        return None;
+    }
+    let file: Vec<u16> = path[..len]
+        .iter()
+        .copied()
+        .chain("\\Dism.exe\0".encode_utf16())
+        .collect();
+    let args: Vec<u16> = dism_parameters(deep).encode_utf16().chain([0]).collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of_val(&info) as _;
+    info.lpVerb = windows_sys::w!("runas");
+    info.lpFile = file.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return None;
+        }
+        let mut code = 0;
+        let ok = WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0
+            && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        CloseHandle(info.hProcess);
+        ok.then_some(code)
+    }
+}
+pub fn dism(log: &Path, deep: bool) -> String {
+    let msg = match run_dism(deep) {
+        Some(0) => "Очистка компонентов Windows завершена",
+        Some(3010) => "Очистка завершена. Требуется перезагрузка",
+        _ => "Не удалось завершить DISM. Проверьте права и журнал DISM",
+    }
+    .to_owned();
+    append_log(log, &msg);
+    msg
 }

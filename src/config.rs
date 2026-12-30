@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub weekly: bool,
+    #[serde(default)]
+    pub weekday: u32,
+    #[serde(default)]
+    pub share: bool,
     pub device_name: String,
     pub server_url: String,
     pub device_token: String,
@@ -74,6 +80,9 @@ impl Default for Config {
     fn default() -> Self {
         let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "My-PC".to_string());
         Self {
+            weekly: false,
+            weekday: 0,
+            share: false,
             device_name: pc_name,
             server_url: "https://luce-core.a-galimov901.workers.dev".to_string(),
             device_token: "".to_string(),
@@ -118,6 +127,10 @@ pub struct DiskInfo {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RuntimeStatus {
+    #[serde(default)]
+    pub history: crate::history::History,
+    #[serde(default)]
+    pub restart: bool,
     pub last_heartbeat: Option<String>,
     pub last_heartbeat_ok: Option<bool>,
     pub errors_sent_count: u32,
@@ -165,6 +178,8 @@ impl Default for RuntimeStatus {
     fn default() -> Self {
         Self {
             last_heartbeat: None,
+            history: Default::default(),
+            restart: false,
             last_heartbeat_ok: None,
             errors_sent_count: 0,
             aomei_status: String::new(),
@@ -202,6 +217,7 @@ impl Config {
         let mut copy = self.clone();
         copy.device_token.clear();
         copy.chat_id.clear();
+        copy.share = false;
         copy
     }
 
@@ -217,6 +233,7 @@ impl Config {
             return Err("Укажите HTTPS-адрес сервера без параметров и пароля".into());
         }
         if self.device_name.trim().is_empty()
+            || self.weekday > 6
             || !(1..=1440).contains(&self.heartbeat_interval_minutes)
             || !(15..=3600).contains(&self.sentinel_check_seconds)
             || !(1..=90).contains(&self.aomei_max_age_days)
