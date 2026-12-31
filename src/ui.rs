@@ -1,4 +1,5 @@
 mod cleanup;
+mod explorer;
 mod pages;
 mod remote;
 use crate::autostart;
@@ -35,6 +36,7 @@ enum Tab {
     Disks,
     Cleanup,
     Timer,
+    Explorer,
     Settings,
 }
 
@@ -136,6 +138,7 @@ struct LuceApp {
     logs: Vec<String>,
     last_refresh: Instant,
     active_tab: Tab,
+    explorer: explorer::Launcher,
 
     section: usize,
     restart: bool,
@@ -268,6 +271,7 @@ impl LuceApp {
             weekday,
             remote: Default::default(),
             active_tab: Tab::Home,
+            explorer: Default::default(),
             plan: Default::default(),
             shutdown_custom_mins: "60".to_string(),
             edit_device_name,
@@ -852,6 +856,19 @@ fn draw_nav_icon(ui: &mut egui::Ui, tab: Tab, color: egui::Color32) {
             painter.circle_stroke(c, 5.5, stroke);
             painter.line_segment([c, egui::pos2(c.x, rect.top() + 4.5)], stroke);
             painter.line_segment([c, egui::pos2(c.x + 3.0, c.y + 1.5)], stroke);
+        }
+        Tab::Explorer => {
+            let at = |x, y| rect.min + egui::vec2(x, y);
+            let outline = [
+                at(1., 3.),
+                at(6., 3.),
+                at(8., 5.),
+                at(15., 5.),
+                at(15., 13.),
+                at(1., 13.),
+            ];
+            painter.add(egui::Shape::closed_line(outline.to_vec(), stroke));
+            painter.line_segment([at(1., 7.), at(15., 7.)], stroke);
         }
         Tab::Settings => {
             // Шестерёнка
@@ -1598,6 +1615,7 @@ impl LuceApp {
                     (Tab::Disks, "Диски"),
                     (Tab::Cleanup, "Очистка"),
                     (Tab::Timer, "Таймер"),
+                    (Tab::Explorer, "Luce Explorer"),
                 ];
 
                 let mut render_nav_item = |ui: &mut egui::Ui, tab: Tab, label: &str| {
@@ -1635,6 +1653,9 @@ impl LuceApp {
                     );
 
                     if resp.clicked() {
+                        if tab == Tab::Explorer {
+                            self.explorer.locate(&self.app_dir);
+                        }
                         if tab == Tab::Cleanup && !selected {
                             self.plan = Default::default();
                             self.trigger_cleanup(CleanupKind::Scan);
@@ -1881,6 +1902,7 @@ impl LuceApp {
                 Tab::Disks => self.disks_page(ui, p),
                 Tab::Cleanup => self.cleanup_page(ui, p, active_cleanup, cleanup_result),
                 Tab::Timer => self.timer_page(ui, p),
+                Tab::Explorer => self.explorer.show(ui, p),
 
                 Tab::Logs => {
                     ui.horizontal(|ui| {
@@ -2682,6 +2704,7 @@ fn both_themes_render_all_pages() {
             (Tab::Home, 0),
             (Tab::Notifications, 0),
             (Tab::Timer, 0),
+            (Tab::Explorer, 0),
             (Tab::Devices, 0),
             (Tab::Logs, 0),
             (Tab::Disks, 0),
