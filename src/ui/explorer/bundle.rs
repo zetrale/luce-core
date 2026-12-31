@@ -1,18 +1,24 @@
+pub(super) mod migration;
+mod profile;
 use flate2::read::GzDecoder;
+pub(super) use profile::offer_import;
 use ring::digest::{Context, SHA256};
-use std::fs::{self, File};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::NamedTempFile;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/explorer.gz"));
-const HASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/explorer.sha256"));
+type Hash = [u8; 32];
+const HASH: Hash = *include_bytes!(concat!(env!("OUT_DIR"), "/explorer.sha256"));
 const LICENSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/LICENSE"));
 const NOTICES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/THIRD-PARTY-NOTICES.md"));
 
-fn verify(path: &Path) -> io::Result<()> {
+fn digest(path: &Path) -> io::Result<Hash> {
     let mut file = File::open(path)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = [0; 65536];
@@ -23,10 +29,12 @@ fn verify(path: &Path) -> io::Result<()> {
         }
         hash.update(&buf[..n]);
     }
-    if hash.finish().as_ref() != HASH {
-        return Err(io::Error::other(
-            "В папке модуля другая или повреждённая версия. Файл оставлен без изменений.",
-        ));
+    Ok(hash.finish().as_ref().try_into().unwrap())
+}
+
+fn verify(path: &Path, expected: Hash) -> io::Result<()> {
+    if digest(path)? != expected {
+        return Err(io::Error::other("Контрольная сумма Explorer не совпадает."));
     }
     Ok(())
 }
@@ -42,18 +50,86 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-pub(super) fn install(exe: &Path) -> io::Result<()> {
-    let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let modules = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    for folder in [modules, dir] {
-        if !exists(folder)? {
-            fs::create_dir(folder)?;
-        }
+// The first portable build had no receipt. Only adopt its exact embedded EXE.
+const LEGACY: &str = "0e632ca2b0c5f3375a1e326e4194e63b47420eea724970e3d0cea2389c6fdefe";
+const STATE: &str = "luce-module.json";
+const BUNDLE: Package<'static> = Package {
+    hash: HASH,
+    gzip: PAYLOAD,
+};
+
+struct Package<'a> {
+    hash: Hash,
+    gzip: &'a [u8],
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Receipt {
+    bundle: Hash,
+    previous: Option<Hash>,
+    pinned: bool,
+}
+
+fn hex(hash: Hash) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn backup(dir: &Path, hash: Hash) -> PathBuf {
+    dir.join(format!("Luce Explorer.{}.bak", hex(hash)))
+}
+
+fn receipt(dir: &Path) -> io::Result<Option<Receipt>> {
+    let path = dir.join(STATE);
+    if !exists(&path)? {
+        return Ok(None);
     }
-    let installed = exists(exe)?;
-    if installed {
-        verify(exe)?;
-    }
+    Ok(Some(serde_json::from_reader(File::open(path)?.take(4096))?))
+}
+
+fn save(dir: &Path, state: Receipt) -> io::Result<()> {
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, &state)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(STATE))?;
+    Ok(())
+}
+
+fn lock(dir: &Path) -> io::Result<File> {
+    let path = dir.join("luce-module.lock");
+    exists(&path)?;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+}
+
+fn staged(dir: &Path, mut input: impl Read, expected: Hash) -> io::Result<NamedTempFile> {
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    io::copy(&mut input, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    verify(tmp.path(), expected)?;
+    Ok(tmp)
+}
+
+fn can_replace(exe: &Path) -> io::Result<()> {
+    // Windows blocks write access to a mapped executable. Never stop a process.
+    OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(exe)
+        .map(drop)
+        .map_err(|e| match e.raw_os_error() {
+            Some(5 | 32 | 33 | 1224) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Закройте Luce Explorer, включая значок в трее, и проверьте права записи.",
+            ),
+            _ => e,
+        })
+}
+
+fn notices(dir: &Path) -> io::Result<()> {
     for (name, data) in [("LICENSE", LICENSE), ("THIRD-PARTY-NOTICES.md", NOTICES)] {
         let path = dir.join(name);
         if !exists(&path)? {
@@ -62,40 +138,232 @@ pub(super) fn install(exe: &Path) -> io::Result<()> {
             tmp.persist_noclobber(path)?;
         }
     }
-    if !installed {
-        let mut tmp = NamedTempFile::new_in(dir)?;
-        io::copy(&mut GzDecoder::new(PAYLOAD), &mut tmp)?;
-        tmp.as_file().sync_all()?;
-        verify(tmp.path())?;
-        tmp.persist_noclobber(exe)?;
-    }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(PartialEq, Debug)]
+enum Outcome {
+    Current,
+    Updated,
+    Deferred,
+    Pinned,
+}
 
-    #[test]
-    fn unpack_and_reopen_preserves_profile_and_refuses_unknown_exe() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("Modules/Luce Explorer");
-        let path = dir.join("Luce Explorer.exe");
-        install(&path).unwrap();
-        verify(&path).unwrap();
-        assert_eq!(fs::read(dir.join("LICENSE")).unwrap(), LICENSE);
-        assert_eq!(
-            fs::read(dir.join("THIRD-PARTY-NOTICES.md")).unwrap(),
-            NOTICES
-        );
-        let profile = dir.join("Luce Profile");
-        fs::create_dir(&profile).unwrap();
-        let settings = profile.join("settings.toml");
-        fs::write(&settings, b"test").unwrap();
-        install(&path).unwrap();
-        assert_eq!(fs::read(settings).unwrap(), b"test");
-        fs::write(&path, b"other").unwrap();
-        assert!(install(&path).is_err());
-        assert_eq!(fs::read(path).unwrap(), b"other");
+impl Package<'_> {
+    fn ensure(&self, exe: &Path, retry: bool) -> io::Result<Outcome> {
+        let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let modules = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        for folder in [modules, dir] {
+            if !exists(folder)? {
+                fs::create_dir(folder)?;
+            }
+        }
+        let _guard = lock(dir)?;
+        let state = receipt(dir)?;
+        if !exists(exe)? {
+            notices(dir)?;
+            let tmp = staged(dir, GzDecoder::new(self.gzip), self.hash)?;
+            tmp.persist_noclobber(exe)?;
+            save(
+                dir,
+                Receipt {
+                    bundle: self.hash,
+                    previous: None,
+                    pinned: false,
+                },
+            )?;
+            return Ok(Outcome::Current);
+        }
+        let current = digest(exe)?;
+        if current == self.hash {
+            notices(dir)?;
+            if state.is_none_or(|s| s.bundle != current || s.pinned) {
+                save(
+                    dir,
+                    Receipt {
+                        bundle: current,
+                        previous: state.and_then(|s| s.previous).filter(|h| *h != current),
+                        pinned: false,
+                    },
+                )?;
+            }
+            return Ok(Outcome::Current);
+        }
+        if let Some(s) = state {
+            if s.bundle != current && s.previous != Some(current) {
+                return Err(io::Error::other(
+                    "Файл Explorer изменён вне Luce Core. Обновление отменено.",
+                ));
+            }
+            if !retry && s.pinned && s.bundle == self.hash {
+                return Ok(Outcome::Pinned);
+            }
+        } else if hex(current) != LEGACY {
+            return Err(io::Error::other(
+                "Неизвестная копия Explorer. Файл оставлен без изменений.",
+            ));
+        }
+        if let Err(e) = can_replace(exe) {
+            return if e.kind() == io::ErrorKind::WouldBlock {
+                Ok(Outcome::Deferred)
+            } else {
+                Err(e)
+            };
+        }
+        let tmp = staged(dir, GzDecoder::new(self.gzip), self.hash)?;
+        let old = backup(dir, current);
+        if exists(&old)? {
+            verify(&old, current)?;
+        } else {
+            staged(dir, File::open(exe)?, current)?.persist_noclobber(&old)?;
+        }
+        notices(dir)?;
+        verify(exe, current)?;
+        // Publish both accepted hashes first. After an interruption the old
+        // executable is still valid and a pending update can be retried.
+        let next = Receipt {
+            bundle: self.hash,
+            previous: Some(current),
+            pinned: false,
+        };
+        save(dir, next)?;
+        if let Err(e) = tmp.persist(exe) {
+            if let Some(old_state) = state {
+                save(dir, old_state)?;
+            }
+            return Err(e.error);
+        }
+        if let Err(e) = verify(exe, self.hash) {
+            restore(dir, exe, next)?;
+            return Err(e);
+        }
+        if let Some(stale) = state.and_then(|s| s.previous).filter(|h| *h != current) {
+            let path = backup(dir, stale);
+            if exists(&path).unwrap_or(false) && verify(&path, stale).is_ok() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(Outcome::Updated)
     }
 }
+
+fn restore(dir: &Path, exe: &Path, state: Receipt) -> io::Result<()> {
+    let previous = state
+        .previous
+        .ok_or_else(|| io::Error::other("Нет резервной копии."))?;
+    let path = backup(dir, previous);
+    if !exists(&path)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let tmp = staged(dir, File::open(path)?, previous)?;
+    save(
+        dir,
+        Receipt {
+            pinned: true,
+            ..state
+        },
+    )?;
+    if let Err(e) = tmp.persist(exe) {
+        save(dir, state)?;
+        return Err(e.error);
+    }
+    verify(exe, previous)
+}
+
+fn rollback(exe: &Path, expected: Hash) -> io::Result<()> {
+    let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !exists(dir.parent().ok_or(io::ErrorKind::InvalidInput)?)? || !exists(dir)? || !exists(exe)?
+    {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let _guard = lock(dir)?;
+    let state = receipt(dir)?
+        .filter(|s| s.bundle == expected)
+        .ok_or_else(|| io::Error::other("Нет резервной копии для этой сборки."))?;
+    verify(exe, expected)?;
+    can_replace(exe)?;
+    restore(dir, exe, state)
+}
+
+pub(super) fn install(exe: &Path) -> io::Result<()> {
+    BUNDLE.ensure(exe, false).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    Rollback,
+    Retry,
+}
+
+pub(super) fn recovery(exe: &Path) -> Option<Recovery> {
+    let dir = exe.parent()?;
+    let state = receipt(dir).ok()??;
+    let old = backup(dir, state.previous?);
+    if state.bundle != HASH || !exists(&old).ok()? || !old.is_file() {
+        return None;
+    }
+    Some(if state.pinned {
+        Recovery::Retry
+    } else {
+        Recovery::Rollback
+    })
+}
+
+impl Recovery {
+    pub(super) fn apply(self, exe: &Path) -> io::Result<()> {
+        match self {
+            Self::Rollback => rollback(exe, HASH),
+            Self::Retry => match BUNDLE.ensure(exe, true)? {
+                Outcome::Deferred => Err(io::Error::other(
+                    "Закройте Explorer и проверьте права записи.",
+                )),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn update_pending() -> bool {
+    WAITING.load(Ordering::Relaxed)
+}
+
+// Do not unpack a module just because Core starts. Once installed, the
+// module can also be opened directly by Windows, without visiting the UI.
+pub(crate) fn update_installed_explorer(core: &Path) {
+    use crate::config::append_log;
+    let exe = core.join("Modules/Luce Explorer").join(super::EXE);
+    let log = core.join("luce-core.log");
+    std::thread::spawn(move || {
+        let mut waiting = false;
+        while exe.is_file() {
+            if !waiting || can_replace(&exe).is_ok() {
+                match BUNDLE.ensure(&exe, false) {
+                    Ok(Outcome::Deferred) => {
+                        if !waiting {
+                            WAITING.store(true, Ordering::Relaxed);
+                            append_log(&log, "Обновление Explorer отложено до освобождения файла.");
+                        }
+                        waiting = true;
+                    }
+                    Ok(Outcome::Updated) => {
+                        append_log(&log, "Luce Explorer обновлён. Предыдущая версия сохранена.");
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {}
+                    Err(e) => {
+                        append_log(&log, &format!("Обновление Luce Explorer отменено: {e}"));
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+        WAITING.store(false, Ordering::Relaxed);
+    });
+}
+
+#[cfg(test)]
+mod tests;

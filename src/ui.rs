@@ -1,5 +1,7 @@
 mod cleanup;
 mod explorer;
+#[cfg(feature = "portable")]
+pub(crate) use explorer::bundle::update_installed_explorer;
 mod pages;
 mod remote;
 use crate::autostart;

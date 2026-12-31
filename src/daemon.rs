@@ -203,6 +203,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
     if created {
         append_log(&log_path, "Создан новый файл настроек config.json.");
     }
+    #[cfg(feature = "portable")]
+    crate::ui::update_installed_explorer(&app_dir);
 
     create_shutdown_listener_window();
 

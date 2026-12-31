@@ -1,6 +1,6 @@
 mod bindings;
 #[cfg(feature = "portable")]
-mod bundle;
+pub(super) mod bundle;
 use super::{egui, primary_button, section, toggle, Palette};
 use bindings::State;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,10 @@ pub(super) struct Launcher {
     last_check: Option<Instant>,
     state: Option<State>,
     binding_error: Option<String>,
+    #[cfg(feature = "portable")]
+    recovery: Option<bundle::Recovery>,
+    #[cfg(feature = "portable")]
+    migration: Option<bundle::migration::Migration>,
 }
 
 fn candidates(core: &Path, desktop: Option<&Path>) -> impl Iterator<Item = PathBuf> {
@@ -60,15 +64,28 @@ impl Launcher {
             return Err("Выберите файл Luce Explorer.exe.".into());
         }
         prepare(path)?;
-        Command::new(path)
+        let result = Command::new(path)
             .current_dir(path.parent().unwrap())
             .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Не удалось открыть Luce Explorer. {e}"))
+            .map(|_| ());
+        #[cfg(feature = "portable")]
+        if let Err(e) = &result {
+            if bundle::recovery(path) == Some(bundle::Recovery::Rollback) {
+                return Err(match bundle::Recovery::Rollback.apply(path) {
+                    Ok(()) => format!("Не удалось открыть Explorer ({e}). Предыдущая версия восстановлена. Нажмите «Открыть» ещё раз."),
+                    Err(undo) => format!("Не удалось открыть Explorer ({e}). Ошибка отката: {undo}"),
+                });
+            }
+        }
+        result.map_err(|e| format!("Не удалось открыть Luce Explorer. {e}"))
     }
 
     fn refresh(&mut self) {
         self.last_check = Some(Instant::now());
+        #[cfg(feature = "portable")]
+        {
+            self.recovery = self.path.as_deref().and_then(bundle::recovery);
+        }
         let next = self
             .path
             .as_deref()
@@ -77,6 +94,14 @@ impl Launcher {
             self.binding_error = None;
         }
         self.state = next;
+        #[cfg(feature = "portable")]
+        {
+            self.migration = self
+                .path
+                .as_deref()
+                .zip(next)
+                .and_then(|(path, state)| bundle::migration::detect(path, state));
+        }
     }
 
     fn replacement(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -93,6 +118,8 @@ impl Launcher {
             toggle(ui, &mut requested, "Заменить стандартный Проводник Windows");
         });
         let hint = match self.state {
+            #[cfg(feature = "portable")]
+            Some(State::Conflict) if self.migration.is_some() => "Папки и Win+E сейчас открывает отдельный Luce Explorer.",
             None if self.path.is_none() => "Сначала укажите путь к Luce Explorer через кнопку открытия.",
             None => "Не удалось проверить привязки Windows.",
             Some(State::Conflict) => "Обнаружена другая привязка папок или Win+E. Отключите её в приложении, которое её установило.",
@@ -124,6 +151,14 @@ impl Launcher {
                 }
             }
         }
+        #[cfg(feature = "portable")]
+        if let (Some(migration), Some(path)) = (&self.migration, &self.path) {
+            if ui.link(migration.label()).clicked() {
+                let result = migration.confirm(path);
+                self.refresh();
+                self.binding_error = result.err();
+            }
+        }
         if let Some(message) = &self.binding_error {
             ui.colored_label(p.red, message);
         }
@@ -134,7 +169,10 @@ impl Launcher {
         ui.add_space(12.);
         section(ui, p, "ФАЙЛОВЫЙ МЕНЕДЖЕР", |ui| {
             if let Some(path) = &self.path {
-                if cfg!(feature = "portable") {
+                #[cfg(feature = "portable")]
+                if bundle::update_pending() {
+                    ui.colored_label(p.amber, "Обновление ожидает завершения Luce Explorer. Выйдите из него через меню в трее. Core повторит попытку в течение 15 секунд.");
+                } else if !path.is_file() {
                     ui.label("Встроенный проводник распакуется при первом открытии или включении замены.");
                 }
                 ui.colored_label(p.muted, path.display().to_string());
@@ -147,6 +185,28 @@ impl Launcher {
             {
                 self.error = self.open().err();
             }
+            #[cfg(feature = "portable")]
+            if let (Some(action), Some(path)) = (self.recovery, &self.path) {
+                use bundle::Recovery;
+                let (status, label) = match action {
+                    Recovery::Rollback => ("Сохранена предыдущая версия.", "Откатить обновление"),
+                    Recovery::Retry => (
+                        "Обновление приостановлено после отката.",
+                        "Установить встроенную версию",
+                    ),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(p.muted, status);
+                    if ui.link(label).clicked() && rfd::MessageDialog::new()
+                        .set_title(label)
+                        .set_description("Полностью закройте Luce Explorer перед заменой. Профиль и настройки сохранятся. Продолжить?")
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show() == rfd::MessageDialogResult::Yes {
+                        self.error = action.apply(path).err().map(|e| e.to_string());
+                        self.last_check = None;
+                    }
+                });
+            }
             if let Some(error) = &self.error {
                 ui.colored_label(p.red, error);
             }
@@ -158,7 +218,10 @@ impl Launcher {
 
 fn prepare(path: &Path) -> Result<(), String> {
     #[cfg(feature = "portable")]
-    bundle::install(path).map_err(|e| format!("Не удалось подготовить Luce Explorer. {e}"))?;
+    {
+        bundle::install(path).map_err(|e| format!("Не удалось подготовить Luce Explorer. {e}"))?;
+        bundle::offer_import(path).map_err(|e| e.to_string())?;
+    }
     #[cfg(not(feature = "portable"))]
     let _ = path;
     Ok(())

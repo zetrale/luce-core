@@ -78,16 +78,52 @@ fn check(code: u32) -> io::Result<()> {
 // A single registry transaction prevents partial updates if a handler changes
 // between the UI refresh and the click. Closing it without a commit rolls back.
 pub(super) fn set(path: &Path, on: bool) -> io::Result<()> {
-    if on && (!path.is_absolute() || !path.is_file()) {
+    change(
+        KEYS,
+        path,
+        if on { Change::Enable } else { Change::Disable },
+    )?;
+    notify();
+    Ok(())
+}
+
+fn notify() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
+}
+
+#[cfg(feature = "portable")]
+pub(super) fn transfer(from: &Path, to: &Path) -> io::Result<()> {
+    change(KEYS, from, Change::Transfer(to.to_owned()))?;
+    notify();
+    Ok(())
+}
+
+enum Change {
+    Enable,
+    Disable,
+    #[cfg(feature = "portable")]
+    Transfer(std::path::PathBuf),
+}
+
+fn change(keys: [&str; 3], path: &Path, action: Change) -> io::Result<()> {
+    let on = matches!(action, Change::Enable);
+    let new = match &action {
+        Change::Enable => Some(path),
+        Change::Disable => None,
+        #[cfg(feature = "portable")]
+        Change::Transfer(to) => Some(to.as_path()),
+    };
+    if new.is_some_and(|p| !p.is_absolute() || !p.is_file()) {
         return Err(io::ErrorKind::NotFound.into());
     }
+    let replacement = new.map(commands).transpose()?;
     let raw = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null()) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: CreateTransaction returned a new handle owned by this call.
     let tx = unsafe { OwnedHandle::from_raw_handle(raw) };
-    for (name, cmd) in KEYS.into_iter().zip(commands(path)?) {
+    for (i, (name, cmd)) in keys.into_iter().zip(commands(path)?).enumerate() {
         let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
         let mut handle = null_mut();
         let mut disposition = 0;
@@ -113,14 +149,18 @@ pub(super) fn set(path: &Path, on: bool) -> io::Result<()> {
                     HKEY_CURRENT_USER,
                     wide.as_ptr(),
                     0,
-                    KEY_READ,
+                    if new.is_some() {
+                        KEY_READ | KEY_SET_VALUE
+                    } else {
+                        KEY_READ
+                    },
                     &mut handle,
                     tx.as_raw_handle(),
                     null(),
                 )
             }
         };
-        if !on && result == ERROR_FILE_NOT_FOUND {
+        if new.is_none() && result == ERROR_FILE_NOT_FOUND {
             continue;
         }
         check(result)?;
@@ -136,6 +176,11 @@ pub(super) fn set(path: &Path, on: bool) -> io::Result<()> {
         } else {
             if !matches(&key, &cmd) {
                 return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if let Some(ref next) = replacement {
+                key.set_string("", &next[i])
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                continue;
             }
             drop(key);
             check(unsafe {
@@ -160,6 +205,45 @@ pub(super) fn set(path: &Path, on: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "portable")]
+    #[test]
+    #[ignore = "Uses three temporary, non-shell HKCU test keys on Windows"]
+    fn isolated_registry_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.exe");
+        let target = dir.path().join("new.exe");
+        std::fs::write(&source, b"old").unwrap();
+        std::fs::write(&target, b"new").unwrap();
+        let root = format!(
+            r"Software\LuceCoreTest-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let names = ["open", "explore", "win-e"].map(|n| format!(r"{root}\{n}"));
+        let keys = names.each_ref().map(String::as_str);
+        assert!(CURRENT_USER.open(&root).is_err());
+        change(keys, &source, Change::Enable).unwrap();
+        let check_all = |path: &Path| {
+            for (key, cmd) in keys.into_iter().zip(commands(path).unwrap()) {
+                assert!(matches(&CURRENT_USER.open(key).unwrap(), &cmd));
+            }
+        };
+        check_all(&source);
+        change(keys, &source, Change::Transfer(target.clone())).unwrap();
+        check_all(&target);
+        change(keys, &target, Change::Transfer(source.clone())).unwrap();
+        check_all(&source);
+        // A competing handler changes only the last verb. The first two
+        // writes must disappear when the transaction is dropped.
+        let last = CURRENT_USER.create(keys[2]).unwrap();
+        last.set_string("", "foreign").unwrap();
+        assert!(change(keys, &source, Change::Transfer(target)).is_err());
+        assert_eq!(last.get_string("").unwrap(), "foreign");
+        last.set_string("", &commands(&source).unwrap()[2]).unwrap();
+        drop(last);
+        check_all(&source);
+        change(keys, &source, Change::Disable).unwrap();
+        CURRENT_USER.remove_tree(&root).unwrap();
+    }
     #[test]
     fn observes_external_changes_without_claiming_another_copy() {
         let path = Path::new(r"C:\Мои программы\Luce Explorer.exe");

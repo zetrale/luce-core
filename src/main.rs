@@ -27,7 +27,9 @@ fn acquire_single_instance(name: &str) -> bool {
     let mut wide: Vec<u16> = name.encode_utf16().collect();
     wide.push(0);
     unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        // The tray thread owns its mutex for its lifetime. Windows reports
+        // abandonment to the UI even if the daemon cannot signal a clean exit.
+        let handle = CreateMutexW(std::ptr::null(), 1, wide.as_ptr());
         if handle.is_null() {
             return false;
         }
@@ -44,7 +46,9 @@ fn main() {
         if !acquire_single_instance("Local\\LuceCoreUiMutex") {
             return;
         }
-        let exit = match exit_signal::ExitSignal::open(exit_signal::NAME) {
+        let exit = match exit_signal::ExitSignal::open(exit_signal::NAME)
+            .and_then(|signal| signal.watch_owner(exit_signal::DAEMON_MUTEX))
+        {
             Ok(signal) => Some(signal),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if args.iter().any(|a| a == "--from-tray") {
@@ -63,7 +67,7 @@ fn main() {
         return;
     }
 
-    if !acquire_single_instance("Local\\LuceCoreDaemonMutex") {
+    if !acquire_single_instance(exit_signal::DAEMON_MUTEX) {
         if !is_minimized {
             daemon::spawn_ui_process();
         }
