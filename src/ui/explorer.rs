@@ -153,7 +153,24 @@ impl Launcher {
         }
         #[cfg(feature = "portable")]
         if let (Some(migration), Some(path)) = (&self.migration, &self.path) {
-            if ui.link(migration.label()).clicked() {
+            let clicked = ui
+                .scope(|ui| {
+                    let accent = super::accent(ui);
+                    ui.spacing_mut().button_padding = egui::vec2(16., 8.);
+                    let button = super::secondary_button(migration.label(), p)
+                        .min_size(egui::vec2(0., 36.))
+                        .wrap();
+                    let button = if self.state == Some(State::Conflict) {
+                        button
+                        .stroke(egui::Stroke::new(1_f32, accent))
+                            .fill(accent.gamma_multiply(0.12))
+                    } else {
+                        button
+                    };
+                    ui.add(button).clicked()
+                })
+                .inner;
+            if clicked {
                 let result = migration.confirm(path);
                 self.refresh();
                 self.binding_error = result.err();
