@@ -1,4 +1,6 @@
 mod bindings;
+#[cfg(feature = "portable")]
+mod bundle;
 use super::{egui, primary_button, section, toggle, Palette};
 use bindings::State;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,10 @@ impl Launcher {
         self.error = None;
         self.last_check = None;
         self.binding_error = None;
+        if cfg!(feature = "portable") {
+            self.path = Some(core.join("Modules").join("Luce Explorer").join(EXE));
+            return;
+        }
         if !self.path.as_ref().is_some_and(|path| path.is_file()) {
             self.path = candidates(core, dirs::desktop_dir().as_deref())
                 .find(|path| path.is_absolute() && path.is_file());
@@ -36,7 +42,7 @@ impl Launcher {
 
     fn open(&mut self) -> Result<(), String> {
         self.last_check = None;
-        if !self.path.as_ref().is_some_and(|path| path.is_file()) {
+        if !cfg!(feature = "portable") && !self.path.as_ref().is_some_and(|path| path.is_file()) {
             self.path = rfd::FileDialog::new()
                 .set_title("Выберите Luce Explorer.exe")
                 .add_filter("Приложение", &["exe"])
@@ -53,6 +59,7 @@ impl Launcher {
             self.path = None;
             return Err("Выберите файл Luce Explorer.exe.".into());
         }
+        prepare(path)?;
         Command::new(path)
             .current_dir(path.parent().unwrap())
             .spawn()
@@ -108,11 +115,12 @@ impl Launcher {
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show() == rfd::MessageDialogResult::Yes;
                 if confirmed {
-                    let result = bindings::set(path, requested);
+                    let result = (if requested { prepare(path) } else { Ok(()) }).and_then(|_| {
+                        bindings::set(path, requested)
+                            .map_err(|e| format!("Не удалось изменить привязки Windows. {e}"))
+                    });
                     self.refresh();
-                    self.binding_error = result
-                        .err()
-                        .map(|e| format!("Не удалось изменить привязки Windows. {e}"));
+                    self.binding_error = result.err();
                 }
             }
         }
@@ -126,6 +134,9 @@ impl Launcher {
         ui.add_space(12.);
         section(ui, p, "ФАЙЛОВЫЙ МЕНЕДЖЕР", |ui| {
             if let Some(path) = &self.path {
+                if cfg!(feature = "portable") {
+                    ui.label("Встроенный проводник распакуется при первом открытии или включении замены.");
+                }
                 ui.colored_label(p.muted, path.display().to_string());
             } else {
                 ui.label("При открытии выберите Luce Explorer.exe в папке проводника.");
@@ -143,6 +154,14 @@ impl Launcher {
             self.replacement(ui, p);
         });
     }
+}
+
+fn prepare(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "portable")]
+    bundle::install(path).map_err(|e| format!("Не удалось подготовить Luce Explorer. {e}"))?;
+    #[cfg(not(feature = "portable"))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
