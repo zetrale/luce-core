@@ -3,3 +3,6 @@ resolver = "2"
 members = ["apps/luce-core"]
 # Explorer keeps its own dependency lockfile, build profiles and MSVC flags.
 exclude = ["apps/luce-explorer"]
+
+[workspace.package]
+version = "1.4.0"

@@ -19,6 +19,8 @@ mod toast;
 mod ui;
 mod updater;
 mod uptime;
+#[cfg(feature = "portable")]
+mod version_info;
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::CreateMutexW;

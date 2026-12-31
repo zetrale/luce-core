@@ -128,6 +128,17 @@ struct UiShared {
     update_dismissed: bool,
     is_checking_updates: bool,
     update_check_notice: Option<String>,
+    #[cfg(feature = "portable")]
+    package: PackageState,
+}
+
+#[cfg(feature = "portable")]
+enum PackageState {
+    Idle,
+    Downloading,
+    Ready(tempfile::TempPath),
+    Failed(String),
+    Installed(PathBuf),
 }
 
 struct LuceApp {
@@ -245,15 +256,20 @@ impl LuceApp {
             cleanup_result: initial_cleanup_res,
             available_update: None,
             update_dismissed: false,
-            is_checking_updates: false,
+            is_checking_updates: cfg_for_bg.check_updates_enabled,
             update_check_notice: None,
+            #[cfg(feature = "portable")]
+            package: PackageState::Idle,
         }));
 
         let shared_bg = Arc::clone(&shared);
         thread::spawn(move || {
             if cfg_for_bg.check_updates_enabled {
-                if let Ok(Some(upd)) = check_github_update() {
-                    shared_bg.lock().unwrap().available_update = Some(upd);
+                let result = check_github_update();
+                let mut state = shared_bg.lock().unwrap();
+                state.is_checking_updates = false;
+                if let Ok(update) = result {
+                    state.available_update = update;
                 }
             }
         });
@@ -456,6 +472,14 @@ impl LuceApp {
 
         {
             let mut st = shared.lock().unwrap();
+            #[cfg(feature = "portable")]
+            match st.package {
+                PackageState::Installed(_) | PackageState::Downloading | PackageState::Ready(_) => {
+                    st.update_dismissed = false;
+                    return;
+                }
+                _ => st.package = PackageState::Idle,
+            }
             if st.is_checking_updates {
                 return;
             }
@@ -1296,6 +1320,91 @@ fn clock_badge(ui: &mut egui::Ui, accent: egui::Color32) {
 }
 
 impl LuceApp {
+    #[cfg(feature = "portable")]
+    fn package_controls(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        package: &crate::updater::package::Package,
+    ) {
+        use crate::updater::package::install;
+        let mut state = self.shared.lock().unwrap();
+        match &state.package {
+            PackageState::Idle => {
+                ui.label(
+                    "Один пакет для Core и Explorer. После загрузки можно подтвердить установку.",
+                );
+                if ui
+                    .add_sized([180., 34.], primary_button("Скачать обновление", p))
+                    .clicked()
+                {
+                    state.package = PackageState::Downloading;
+                    let shared = self.shared.clone();
+                    let package = package.clone();
+                    thread::spawn(move || {
+                        let result = package.download();
+                        let mut state = shared.lock().unwrap();
+                        state.update_dismissed = false;
+                        state.package = match result {
+                            Ok(file) => PackageState::Ready(file),
+                            Err(e) => PackageState::Failed(e),
+                        };
+                    });
+                }
+            }
+            PackageState::Downloading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Скачиваем и проверяем пакет…");
+                });
+            }
+            PackageState::Ready(_) => {
+                ui.label("Пакет проверен. Сохраним прежний EXE рядом с Core. Новая версия заработает после выхода из трея и повторного запуска.");
+                if self.status.shutdown_at_ts > 0 {
+                    ui.colored_label(p.amber, "Выход из Core отменит запущенный таймер.");
+                }
+                if ui
+                    .add_sized([180., 34.], primary_button("Установить", p))
+                    .clicked()
+                {
+                    if let PackageState::Ready(file) =
+                        std::mem::replace(&mut state.package, PackageState::Idle)
+                    {
+                        state.package = match install(file, package) {
+                            Ok(path) => PackageState::Installed(path),
+                            Err(e) => PackageState::Failed(e.to_string()),
+                        };
+                    }
+                }
+            }
+            PackageState::Failed(error) => {
+                ui.colored_label(p.red, error);
+                if ui.link("Открыть релизы на GitHub").clicked() {
+                    open_url(GITHUB_RELEASES_URL);
+                }
+            }
+            PackageState::Installed(path) => {
+                ui.colored_label(p.green, "Обновление установлено. Выйдите из Core через трей и запустите его снова. Если Explorer открыт, выйдите из него через трей для обновления.");
+                ui.label(format!("Резервная копия — {}", path.display()));
+            }
+        }
+        let close = match state.package {
+            PackageState::Downloading => "Свернуть",
+            PackageState::Installed(_) | PackageState::Failed(_) => "Закрыть",
+            PackageState::Ready(_) => "Отменить",
+            PackageState::Idle => "Позже",
+        };
+        if ui
+            .add_sized([120., 32.], secondary_button(close, p))
+            .clicked()
+        {
+            if matches!(state.package, PackageState::Ready(_)) {
+                state.package = PackageState::Idle;
+            }
+            state.update_dismissed = true;
+        }
+    }
+
     fn update_controls(&mut self, ui: &mut egui::Ui, p: Palette, busy: bool, notice: Option<&str>) {
         ui.add_space(8.0);
         ui.separator();
@@ -1323,6 +1432,11 @@ impl LuceApp {
             }
         });
         ui.add_space(4.0);
+        #[cfg(feature = "portable")]
+        ui.colored_label(
+            p.muted,
+            "Обновления Luce Core включают встроенный Luce Explorer.",
+        );
         toggle(
             ui,
             &mut self.edit_check_updates,
@@ -1983,12 +2097,12 @@ impl LuceApp {
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .fixed_size([380.0, 200.0])
+                    .default_width(410.0)
                     .show(ctx, |ui| {
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Вышла новая версия Luce Core v{} (установлена v{})",
+                                "Доступна версия Luce Core v{} (установлена v{})",
                                 upd.latest_version, CURRENT_VERSION
                             ))
                             .strong()
@@ -2014,6 +2128,11 @@ impl LuceApp {
 
                         ui.add_space(12.0);
 
+                        #[cfg(feature = "portable")]
+                        if let Some(package) = &upd.package {
+                            self.package_controls(ui, p, package);
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .add_sized([175.0, 32.0], primary_button("Скачать на GitHub", p))

@@ -9727,10 +9727,11 @@ fn about_wordmark(p: &Palette) -> AnyElement {
 }
 
 fn about(p: &Palette, _cx: &mut App) -> Vec<AnyElement> {
-    // No outbound action until Luce Explorer has a public repository.
-    let github = div().h(px(32.)).px_4().flex().items_center()
+    let github = div().id("luce-releases").h(px(32.)).px_4().flex().items_center()
         .rounded(theme::RADIUS_SM).border_1().border_color(p.border)
-        .text_sm().text_color(p.text_tertiary).child("GitHub").into_any_element();
+        .text_sm().text_color(p.text).child("GitHub").cursor_pointer()
+        .on_click(|_, _, cx| cx.open_url("https://github.com/zetrale/luce-core/releases"))
+        .into_any_element();
     let stop = div().id("luce-emergency-exit").h(px(36.)).px_4().flex().items_center()
         .rounded(theme::RADIUS_SM).border_1().border_color(rgb(0xe05252))
         .bg(rgb(0xb52832)).text_color(rgb(0xffffff)).text_sm().cursor_pointer()
@@ -9753,7 +9754,8 @@ fn about(p: &Palette, _cx: &mut App) -> Vec<AnyElement> {
             );
         }).into_any_element();
     vec![
-        card(p, L::Info, &format!("Версия {}", crate::installer::version()), None, github),
+        card(p, L::Info, &format!("Версия {}", crate::installer::version()),
+            Some("Встроенный проводник обновляется вместе с Luce Core. Проверка обновлений доступна в настройках Luce Core."), github),
         card(p, L::Power, "Экстренное выключение Luce Explorer",
             Some("Остановит эту копию вместе с фоновыми процессами. Автозапуск и привязки Windows сохранятся."), stop),
     ]

@@ -23,7 +23,11 @@ fn real_explorer_update_and_rollback() {
         hex(old),
         "6376f91f2dae75c084fcfbe3f062c2aa4b188b17f5837d5e1b69324f32c2083a"
     );
-    assert_eq!(hex(HASH), LEGACY);
+    // A local rebuild has a different digest. Require a known input before
+    // launching either executable in this opt-in integration test.
+    let expected = std::env::var("LUCE_TEST_NEW_SHA256").unwrap_or_else(|_| LEGACY.to_owned());
+    assert_eq!(hex(HASH), expected.to_ascii_lowercase());
+    assert_ne!(old, HASH, "The update test needs two different builds");
     save(
         &dir,
         Receipt {
