@@ -3525,7 +3525,7 @@ impl Default for Settings {
             select_previous_on_up: true,
             decimal_sizes: false,
             binary_prefixes: false,
-            calculate_folder_sizes: false,
+            calculate_folder_sizes: true,
             search_as_you_type: false,
             home_as_this_pc: false,
             disk_list_width: 430.,
@@ -4992,6 +4992,21 @@ mod theme_empty_folder_icon_tests {
         let s = Settings { theme_empty_folder_icon: true, ..Default::default() };
         let saved = toml::to_string_pretty(&s).unwrap();
         assert!(Settings::parse_lenient(&saved).unwrap().theme_empty_folder_icon);
+    }
+}
+
+#[cfg(test)]
+mod folder_size_tests {
+    use super::Settings;
+
+    #[test]
+    fn folder_sizes_default_to_automatic_but_keep_an_explicit_opt_out() {
+        assert!(Settings::default().calculate_folder_sizes);
+        assert!(Settings::parse_lenient("").unwrap().calculate_folder_sizes);
+        let off = Settings::parse_lenient("calculate_folder_sizes = false").unwrap();
+        assert!(!off.calculate_folder_sizes);
+        let saved = toml::to_string(&off.save_table().unwrap()).unwrap();
+        assert!(!Settings::parse_lenient(&saved).unwrap().calculate_folder_sizes);
     }
 }
 
