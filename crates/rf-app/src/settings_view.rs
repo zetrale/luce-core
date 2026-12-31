@@ -2033,6 +2033,23 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     use rf_ui::input::InputState;
     mark_link(p, window, cx);
     let at = ui(cx).at;
+    // Luce Core can also change the current user's folder bindings. Schedule one
+    // refresh per second only while this settings page is being drawn.
+    if at.sub == Some(Sub::WindowsExplorer) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAITING: AtomicBool = AtomicBool::new(false);
+        if !WAITING.swap(true, Ordering::Relaxed) {
+            let active = crate::luce_folders::active();
+            if crate::DEFAULT_FM.swap(active, Ordering::Relaxed) != active {
+                crate::luce_folders::FAILED.store(false, Ordering::Relaxed);
+            }
+            window.spawn(cx, async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                WAITING.store(false, Ordering::Relaxed);
+                let _ = cx.update(|window, _| window.refresh());
+            }).detach();
+        }
+    }
     PAGE_SCROLL.with(|h| *h.borrow_mut() = Some(scroll.clone()));
     if at.sub == Some(Sub::Shortcuts) && ui(cx).shortcut_box.is_none() {
         // (the shortcut list's filter box is an input too)
