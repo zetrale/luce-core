@@ -5,7 +5,7 @@ use super::*;
 fn real_explorer_update_and_rollback() {
     use std::process::Command;
     use std::time::{Duration, Instant};
-    let root = tempfile::tempdir_in(std::env::current_dir().unwrap().join("target")).unwrap();
+    let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Modules/Luce Explorer");
     let exe = dir.join("Luce Explorer.exe");
     let profile = dir.join("Luce Profile");

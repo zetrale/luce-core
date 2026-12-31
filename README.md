@@ -60,6 +60,18 @@
 
 Для сборки под Windows нужны Rust с поддержкой File::lock (1.89 или новее), инструменты MSVC и Windows SDK. Используйте `cargo test --locked` и `cargo build --release --locked`.
 
+### Сборка с Luce Explorer
+
+Исходники Core находятся в `apps/luce-core`. Команды Cargo для Core выполняются из корня репозитория. У Explorer отдельный проект Cargo в `apps/luce-explorer` со своим `Cargo.lock` и настройками MSVC. Для самостоятельной сборки Explorer нужен Rust 1.100 или новее.
+
+Портативная сборка пока принимает папку с готовым `Luce Explorer.exe`, `LICENSE` и `THIRD-PARTY-NOTICES.md`. Для тестов укажите отдельный каталог вывода, чтобы сохранить предыдущий EXE.
+
+```powershell
+.\Build-Portable.ps1 -ExplorerDir 'C:\Builds\Luce Explorer' -OutputDir '.\target\portable-test'
+```
+
+Скрипт проверяет Core и собирает `Luce Core.exe`. Встроенный Explorer распаковывается в `Modules\Luce Explorer` рядом с Core при первом открытии или подтверждённом включении замены Проводника.
+
 ## Установка и запуск
 
 1. Скачайте актуальный файл **`luce-core.exe`** из раздела [Releases](https://github.com/zetrale/luce-core/releases).

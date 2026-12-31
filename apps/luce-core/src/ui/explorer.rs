@@ -162,7 +162,7 @@ impl Launcher {
                         .wrap();
                     let button = if self.state == Some(State::Conflict) {
                         button
-                        .stroke(egui::Stroke::new(1_f32, accent))
+                            .stroke(egui::Stroke::new(1_f32, accent))
                             .fill(accent.gamma_multiply(0.12))
                     } else {
                         button

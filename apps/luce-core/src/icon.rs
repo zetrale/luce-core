@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LOGO: &[u8] = include_bytes!("../assets/luce.png");
-const TRAY: &[u8] = include_bytes!("../assets/tray.png");
+const LOGO: &[u8] = include_bytes!("../../../assets/luce.png");
+const TRAY: &[u8] = include_bytes!("../../../assets/tray.png");
 
 pub fn window_icon() -> eframe::egui::IconData {
     eframe::icon_data::from_png_bytes(LOGO).expect("embedded Luce Core logo")
@@ -27,7 +27,7 @@ mod tests {
 
     #[test]
     fn icons_match_windows_resources() {
-        let ico = include_bytes!("../assets/icon.ico");
+        let ico = include_bytes!("../../../assets/icon.ico");
         assert_eq!(&ico[..4], &[0, 0, 1, 0]);
         let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
         let mut sizes = Vec::new();
