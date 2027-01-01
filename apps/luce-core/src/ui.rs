@@ -4,6 +4,7 @@ mod explorer;
 pub(crate) use explorer::bundle::update_installed_explorer;
 mod pages;
 mod remote;
+mod update_dialog;
 use crate::autostart;
 use crate::cleaner::{format_bytes, scan_cache, Scan, Selection, CATEGORIES};
 use crate::cleaner::{run_cache_cleanup, run_recycle_bin_cleanup};
@@ -1381,12 +1382,13 @@ impl LuceApp {
                 open_url(GITHUB_RELEASES_URL);
             }
         }
-        ui.label("Core перезапустится. Сохраните изменения в настройках до обновления. Открытый Explorer обновится после выхода из него.");
         if let Some(reason) = blocked {
             ui.colored_label(p.amber, reason);
         }
-        ui.horizontal(|ui| {
-            if ui.add_enabled(blocked.is_none(), primary_button("Скачать и обновить", p)).clicked() {
+        ui.label(egui::RichText::new(update_dialog::RESTART_NOTE).color(p.muted).size(13.));
+        use update_dialog::{actions, Action};
+        match actions(ui, p, "Скачать и обновить", blocked.is_none()) {
+            Some(Action::Install) => {
                 state.package = PackageState::Downloading;
                 let shared = self.shared.clone();
                 let package = package.clone();
@@ -1406,10 +1408,9 @@ impl LuceApp {
                     ctx.request_repaint();
                 });
             }
-            if ui.add_sized([100., 34.], secondary_button("Позже", p)).clicked() {
-                state.update_dismissed = true;
-            }
-        });
+            Some(Action::Later) => state.update_dismissed = true,
+            None => {}
+        }
     }
 
     fn update_controls(&mut self, ui: &mut egui::Ui, p: Palette, busy: bool, notice: Option<&str>) {
@@ -2124,69 +2125,8 @@ impl LuceApp {
                 }
             });
 
-        // Окно уведомления об обновлении с GitHub
-        if let Some(ref upd) = available_update {
-            if !update_dismissed {
-                egui::Window::new("Доступно обновление")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .default_width(410.0)
-                    .show(ctx, |ui| {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Доступна версия Luce Core v{} (установлена v{})",
-                                upd.latest_version, CURRENT_VERSION
-                            ))
-                            .strong()
-                            .size(13.0)
-                            .color(p.text),
-                        );
-
-                        if !upd.release_notes.is_empty() {
-                            ui.add_space(8.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(85.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&upd.release_notes)
-                                            .size(12.0)
-                                            .color(p.muted),
-                                    );
-                                });
-                        } else {
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new("Рекомендуется обновиться для получения новых функций и исправлений.").size(12.0).color(p.muted));
-                        }
-
-                        ui.add_space(12.0);
-
-                        #[cfg(feature = "portable")]
-                        if let Some(package) = &upd.package {
-                            self.package_controls(ui, p, package);
-                            return;
-                        }
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_sized([175.0, 32.0], primary_button("Скачать на GitHub", p))
-                                .clicked()
-                            {
-                                open_url(GITHUB_RELEASES_URL);
-                                self.shared.lock().unwrap().update_dismissed = true;
-                            }
-
-                            ui.add_space(8.0);
-
-                            if ui
-                                .add_sized([100.0, 32.0], secondary_button("Позже", p))
-                                .clicked()
-                            {
-                                self.shared.lock().unwrap().update_dismissed = true;
-                            }
-                        });
-                    });
-            }
+        if let Some(upd) = available_update.as_ref().filter(|_| !update_dismissed) {
+            self.update_dialog(ctx, p, upd);
         }
 
         // Модальное окно Bug Report
