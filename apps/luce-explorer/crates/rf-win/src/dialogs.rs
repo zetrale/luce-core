@@ -84,7 +84,7 @@ pub fn starts_with_windows() -> bool {
 
 /// [`starts_with_windows`] for another program of the bundle (Run value `name`).
 pub fn starts_with_windows_as(name: &str) -> bool {
-    windows_registry::CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(name)).is_ok()
+    crate::luce_startup::state(name) == crate::luce_startup::State::On
 }
 
 /// The app's own entry starts it with `--background`: no window at sign-in, only what runs in the background (a window at sign-in is more than is wanted).
@@ -190,7 +190,7 @@ pub fn repair_sign_in_task(exe: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let run = windows_registry::CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(RUN_VALUE)).unwrap_or_default();
-    if !starts_exe(&run, exe) {
+    if !starts_exe(&run, exe) || !starts_with_windows() {
         return; // off, or it starts another copy of the app
     }
     let schtasks = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join(r"System32\schtasks.exe");

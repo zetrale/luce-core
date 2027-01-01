@@ -170,7 +170,7 @@ struct LuceApp {
     edit_sentinel_str: String,
     edit_silent_mode: bool,
     edit_check_updates: bool,
-    autostart_enabled: bool,
+    pending_autostart: Option<bool>,
 
     // Усталость Windows
     edit_uptime_enabled: bool,
@@ -300,7 +300,7 @@ impl LuceApp {
             edit_sentinel_str,
             edit_silent_mode,
             edit_check_updates,
-            autostart_enabled: autostart::is_enabled(),
+            pending_autostart: None,
             edit_uptime_enabled,
             edit_uptime_days_str,
             edit_uptime_win,

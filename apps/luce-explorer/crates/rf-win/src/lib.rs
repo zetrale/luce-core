@@ -41,6 +41,7 @@ pub mod embedded_thumb;
 pub mod dialog_jump;
 pub mod dialog_reg;
 pub mod dialogs;
+pub mod luce_startup;
 pub mod smart_app_control;
 pub mod diskusage;
 pub mod duplicates;

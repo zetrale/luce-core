@@ -221,10 +221,9 @@ impl LuceApp {
             };
 
             if cfg_to_sync.is_some() {
-                if self.autostart_enabled != autostart::is_enabled() {
-                    if let Err(e) = autostart::set_enabled(self.autostart_enabled) {
+                if let Some(enabled) = self.pending_autostart.take() {
+                    if let Err(e) = autostart::set_enabled(enabled) {
                         self.settings_notice = e;
-                        self.autostart_enabled = autostart::is_enabled()
                     }
                 }
                 request_refresh(&self.status_path);
@@ -291,7 +290,22 @@ impl LuceApp {
                             ui.label("Имя компьютера");
                             ui.text_edit_singleline(&mut self.edit_device_name);
                         });
-                        toggle(ui, &mut self.autostart_enabled, "Запускать вместе с Windows в трее");
+                        let startup = autostart::state();
+                        let enabled = startup == autostart::State::On;
+                        if let Some(message) = startup.warning() {
+                            self.pending_autostart = None;
+                            ui.add_enabled_ui(false, |ui| {
+                                toggle(ui, &mut false, "Запускать вместе с Windows в трее");
+                            });
+                            warning(ui, p, message);
+                            if ui.button("Автозагрузка Windows").clicked() {
+                                open_url("ms-settings:startupapps");
+                            }
+                        } else {
+                            let mut wanted = self.pending_autostart.unwrap_or(enabled);
+                            toggle(ui, &mut wanted, "Запускать вместе с Windows в трее");
+                            self.pending_autostart = (wanted != enabled).then_some(wanted);
+                        }
                     });
                     section(ui, p, "ОБНОВЛЕНИЯ ПРИЛОЖЕНИЯ", |ui| {
                         self.update_controls(ui, p, busy, notice)

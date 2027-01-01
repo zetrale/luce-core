@@ -9117,7 +9117,13 @@ mod ext_tests {
 }
 
 fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    let start_on = rf_win::dialogs::starts_with_windows_as("Luce Explorer");
+    #[cfg(windows)]
+    let (start_on, startup_warning) = {
+        let state = rf_win::luce_startup::state("Luce Explorer");
+        (state == rf_win::luce_startup::State::On, state.warning())
+    };
+    #[cfg(not(windows))]
+    let (start_on, startup_warning) = (rf_win::dialogs::starts_with_windows_as("Luce Explorer"), None);
     // (the fork samples the two loads only while asked, and the ask lasts 30 s: every look at this page renews it)
     hybrid::watch_load(true);
     let load = hybrid::load_snapshot();
@@ -9160,8 +9166,12 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::Power,
             // (Linux: an autostart entry, read by the desktop at sign-in; see rf-linux `dialogs::set_start_with_windows`)
             if cfg!(target_os = "linux") { t!("Oturum açıldığında rustyfiles'ı aç") } else { t!("Windows başladığında rustyfiles'ı aç") },
-            None,
+            startup_warning,
             switch("start-win", p, start_on, move |window, cx| {
+                if startup_warning.is_some() {
+                    cx.open_url("ms-settings:startupapps");
+                    return;
+                }
                 let args: &[&str] = if cx.global::<Settings>().run_in_background { &[crate::background::START_ARG] } else { &[] };
                 if let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
                     if let Err(e) = rf_win::dialogs::set_start_with_windows_as("Luce Explorer", &exe, args, !start_on) {

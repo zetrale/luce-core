@@ -1,102 +1,56 @@
-use std::process::Command;
+#[path = "../../luce-explorer/crates/rf-win/src/luce_startup.rs"]
+mod startup;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+pub use startup::State;
+use windows_registry::CURRENT_USER;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "LuceCore";
 
-pub fn is_enabled() -> bool {
-    let mut cmd = Command::new("reg.exe");
-    cmd.args(["query", RUN_KEY, "/v", VALUE_NAME]);
+pub fn state() -> State {
+    startup::state(VALUE_NAME)
+}
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    match cmd.output() {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
-    }
+fn command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" --minimized", exe.display()))
 }
 
 pub fn set_enabled(enable: bool) -> Result<(), String> {
-    if enable {
-        let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
-        let exe_str = exe_path.to_string_lossy();
-        let reg_value = format!("\"{}\" --minimized", exe_str);
-
-        let mut cmd = Command::new("reg.exe");
-        cmd.args([
-            "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &reg_value, "/f",
-        ]);
-
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err("Не удалось записать автозапуск в реестр Windows.".to_string())
-        }
-    } else {
-        let mut cmd = Command::new("reg.exe");
-        cmd.args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"]);
-
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if out.status.success() || !is_enabled() {
-            Ok(())
-        } else {
-            Err("Не удалось удалить автозапуск из реестра Windows.".to_string())
-        }
+    let before = state();
+    if let Some(message) = before.warning() {
+        return Err(message.to_owned());
     }
+    if enable == (before == State::On) {
+        return Ok(());
+    }
+    let key = CURRENT_USER.create(startup::RUN).map_err(|e| e.to_string())?;
+    if enable {
+        key.set_string(VALUE_NAME, command()?)
+    } else {
+        key.remove_value(VALUE_NAME)
+    }
+    .map_err(|e| format!("Не удалось изменить автозапуск: {e}"))?;
+    let after = state();
+    if let Some(message) = after.warning() {
+        return Err(message.to_owned());
+    }
+    if enable != (after == State::On) {
+        return Err("Windows не применила настройку автозапуска.".into());
+    }
+    Ok(())
 }
 
-/// Если автозапуск включён, сверяет путь в реестре с текущим расположением .exe и чинит при переносе
+/// Only repair a moved executable if Windows still permits its Run entry.
 pub fn sync_path_if_enabled() -> Option<String> {
-    if !is_enabled() {
+    if state() != State::On {
         return None;
     }
-
-    let Ok(exe_path) = std::env::current_exe() else {
+    let expected = command().ok()?;
+    let key = CURRENT_USER.open(startup::RUN).ok()?;
+    let current = key.get_string(VALUE_NAME).ok()?;
+    if current.eq_ignore_ascii_case(&expected) {
         return None;
-    };
-    let exe_str = exe_path.to_string_lossy().to_string();
-    let expected_value = format!("\"{}\" --minimized", exe_str);
-
-    let mut cmd = Command::new("reg.exe");
-    cmd.args(["query", RUN_KEY, "/v", VALUE_NAME]);
-
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix(VALUE_NAME) {
-                    let rest = rest.trim_start();
-                    if let Some(after_type) = rest.strip_prefix("REG_SZ") {
-                        let current_val = after_type.trim();
-                        if current_val.eq_ignore_ascii_case(&expected_value) {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
     }
-
-    if set_enabled(true).is_ok() {
-        Some(format!("Автозапуск обновлён под новый путь: {}", exe_str))
-    } else {
-        None
-    }
+    CURRENT_USER.create(startup::RUN).ok()?.set_string(VALUE_NAME, &expected).ok()?;
+    Some(format!("Автозапуск обновлён под новый путь: {expected}"))
 }
