@@ -136,9 +136,9 @@ struct UiShared {
 enum PackageState {
     Idle,
     Downloading,
-    Ready(tempfile::TempPath),
+    Installing,
     Failed(String),
-    Installed(PathBuf),
+    Restarting,
 }
 
 struct LuceApp {
@@ -493,7 +493,7 @@ impl LuceApp {
             let mut st = shared.lock().unwrap();
             #[cfg(feature = "portable")]
             match st.package {
-                PackageState::Installed(_) | PackageState::Downloading | PackageState::Ready(_) => {
+                PackageState::Restarting | PackageState::Downloading | PackageState::Installing => {
                     st.update_dismissed = false;
                     return;
                 }
@@ -1368,80 +1368,48 @@ impl LuceApp {
     ) {
         use crate::updater::package::install;
         let mut state = self.shared.lock().unwrap();
-        match &state.package {
-            PackageState::Idle => {
-                ui.label(
-                    "Один пакет для Core и Explorer. После загрузки можно подтвердить установку.",
-                );
-                if ui
-                    .add_sized([180., 34.], primary_button("Скачать обновление", p))
-                    .clicked()
-                {
-                    state.package = PackageState::Downloading;
-                    let shared = self.shared.clone();
-                    let package = package.clone();
-                    thread::spawn(move || {
-                        let result = package.download();
-                        let mut state = shared.lock().unwrap();
-                        state.update_dismissed = false;
-                        state.package = match result {
-                            Ok(file) => PackageState::Ready(file),
-                            Err(e) => PackageState::Failed(e),
-                        };
-                    });
-                }
+        let blocked = if self.status.shutdown_at_ts > 0 {
+            Some("Дождитесь завершения таймера или отмените его перед обновлением.")
+        } else if state.active_cleanup.is_some() || state.is_pairing || state.is_sending_test {
+            Some("Дождитесь завершения текущей операции.")
+        } else {
+            None
+        };
+        if let PackageState::Failed(error) = &state.package {
+            ui.colored_label(p.red, error);
+            if ui.link("Открыть релизы на GitHub").clicked() {
+                open_url(GITHUB_RELEASES_URL);
             }
-            PackageState::Downloading => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Скачиваем и проверяем пакет…");
+        }
+        ui.label("Core перезапустится. Сохраните изменения в настройках до обновления. Открытый Explorer обновится после выхода из него.");
+        if let Some(reason) = blocked {
+            ui.colored_label(p.amber, reason);
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(blocked.is_none(), primary_button("Скачать и обновить", p)).clicked() {
+                state.package = PackageState::Downloading;
+                let shared = self.shared.clone();
+                let package = package.clone();
+                let ctx = ui.ctx().clone();
+                thread::spawn(move || {
+                    let result = package.download().and_then(|file| {
+                        shared.lock().unwrap().package = PackageState::Installing;
+                        ctx.request_repaint();
+                        install(file, &package).map_err(|e| e.to_string())
+                    });
+                    let mut state = shared.lock().unwrap();
+                    state.update_dismissed = false;
+                    state.package = match result {
+                        Ok(()) => PackageState::Restarting,
+                        Err(error) => PackageState::Failed(error),
+                    };
+                    ctx.request_repaint();
                 });
             }
-            PackageState::Ready(_) => {
-                ui.label("Пакет проверен. Сохраним прежний EXE рядом с Core. Новая версия заработает после выхода из трея и повторного запуска.");
-                if self.status.shutdown_at_ts > 0 {
-                    ui.colored_label(p.amber, "Выход из Core отменит запущенный таймер.");
-                }
-                if ui
-                    .add_sized([180., 34.], primary_button("Установить", p))
-                    .clicked()
-                {
-                    if let PackageState::Ready(file) =
-                        std::mem::replace(&mut state.package, PackageState::Idle)
-                    {
-                        state.package = match install(file, package) {
-                            Ok(path) => PackageState::Installed(path),
-                            Err(e) => PackageState::Failed(e.to_string()),
-                        };
-                    }
-                }
+            if ui.add_sized([100., 34.], secondary_button("Позже", p)).clicked() {
+                state.update_dismissed = true;
             }
-            PackageState::Failed(error) => {
-                ui.colored_label(p.red, error);
-                if ui.link("Открыть релизы на GitHub").clicked() {
-                    open_url(GITHUB_RELEASES_URL);
-                }
-            }
-            PackageState::Installed(path) => {
-                ui.colored_label(p.green, "Обновление установлено. Выйдите из Core через трей и запустите его снова. Если Explorer открыт, выйдите из него через трей для обновления.");
-                ui.label(format!("Резервная копия — {}", path.display()));
-            }
-        }
-        let close = match state.package {
-            PackageState::Downloading => "Свернуть",
-            PackageState::Installed(_) | PackageState::Failed(_) => "Закрыть",
-            PackageState::Ready(_) => "Отменить",
-            PackageState::Idle => "Позже",
-        };
-        if ui
-            .add_sized([120., 32.], secondary_button(close, p))
-            .clicked()
-        {
-            if matches!(state.package, PackageState::Ready(_)) {
-                state.package = PackageState::Idle;
-            }
-            state.update_dismissed = true;
-        }
+        });
     }
 
     fn update_controls(&mut self, ui: &mut egui::Ui, p: Palette, busy: bool, notice: Option<&str>) {
@@ -1700,6 +1668,33 @@ impl eframe::App for LuceApp {
 impl LuceApp {
     fn draw(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(250));
+
+        #[cfg(feature = "portable")]
+        {
+            let package = self.shared.lock().unwrap();
+            let restarting = matches!(package.package, PackageState::Restarting);
+            let progress = match package.package {
+                PackageState::Downloading => Some("Скачиваем и проверяем обновление…"),
+                PackageState::Installing => Some("Сохраняем резервную копию и запускаем новую версию…"),
+                PackageState::Restarting => Some("Перезапускаем Luce Core…"),
+                _ => None,
+            };
+            drop(package);
+            if let Some(text) = progress {
+                if !restarting && ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.4);
+                        ui.spinner();
+                        ui.heading(text);
+                        ui.label("Настройки и привязка Telegram сохранятся.");
+                    });
+                });
+                return;
+            }
+        }
 
         if self.last_refresh.elapsed() >= Duration::from_secs(1) {
             self.status = load_status(&self.status_path);

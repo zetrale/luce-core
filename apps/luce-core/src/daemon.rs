@@ -167,6 +167,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
         }
     };
     let app_dir = get_app_dir();
+    #[cfg(feature = "portable")]
+    let restart = crate::updater::restart::listen().ok();
     let config_path = app_dir.join("config.json");
     let status_path = app_dir.join("status.json");
     let log_path = app_dir.join("luce-core.log");
@@ -463,6 +465,12 @@ pub fn run_daemon(open_ui_on_start: bool) {
             }
         }
 
+        #[cfg(feature = "portable")]
+        if restart.as_ref().is_some_and(|signal| signal.wait(0).unwrap_or(false)) {
+            append_log(&log_path, "Обновление установлено. Перезапуск Luce Core.");
+            let _ = exit.notify();
+            return;
+        }
         while let Ok(event) = menu_rx.try_recv() {
             if event.id == open_id {
                 spawn_ui_process();

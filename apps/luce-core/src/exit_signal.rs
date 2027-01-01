@@ -9,6 +9,7 @@ use windows_sys::Win32::System::Threading::{
 
 pub const NAME: &str = r"Local\LuceCoreExitEvent";
 pub const DAEMON_MUTEX: &str = r"Local\LuceCoreDaemonMutex";
+pub const UI_MUTEX: &str = r"Local\LuceCoreUiMutex";
 pub struct ExitSignal {
     event: OwnedHandle,
     owner: Option<OwnedHandle>,
@@ -51,6 +52,13 @@ impl ExitSignal {
     pub fn open(name: &str) -> io::Result<Self> {
         let name: Vec<_> = name.encode_utf16().chain([0]).collect();
         Self::from_handle(unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) })
+    }
+
+    #[cfg(feature = "portable")]
+    pub fn sender(name: &str) -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::EVENT_MODIFY_STATE;
+        let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+        Self::from_handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) })
     }
 
     pub fn notify(&self) -> io::Result<()> {

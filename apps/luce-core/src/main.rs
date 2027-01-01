@@ -41,11 +41,23 @@ fn acquire_single_instance(name: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "portable")]
+    if args.get(1).is_some_and(|s| s == "--after-update") {
+        let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+            return;
+        };
+        if let Err(e) = updater::restart::resume(pid) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                report_error(&format!("Не удалось перезапустить Core: {e}"));
+            }
+            return;
+        }
+    }
     let is_ui = args.iter().any(|a| a == "--ui");
     let is_minimized = args.iter().any(|a| a == "--minimized");
 
     if is_ui {
-        if !acquire_single_instance("Local\\LuceCoreUiMutex") {
+        if !acquire_single_instance(exit_signal::UI_MUTEX) {
             return;
         }
         let exit = match exit_signal::ExitSignal::open(exit_signal::NAME)

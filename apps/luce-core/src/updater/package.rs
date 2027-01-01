@@ -124,7 +124,7 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(file: TempPath, package: &Package) -> io::Result<PathBuf> {
+pub fn install(file: TempPath, package: &Package) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     if !is_bundle(&exe, CURRENT_VERSION)
         || fs::symlink_metadata(&exe)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -133,11 +133,41 @@ pub fn install(file: TempPath, package: &Package) -> io::Result<PathBuf> {
             "Файл Core изменился. Перезапустите приложение.",
         ));
     }
-    swap(&exe, file, package)
+    let tray = super::restart::sender(&exe).map_err(|_| {
+        io::Error::other("Откройте Core из трея этой копии и повторите обновление.")
+    })?;
+    let backup = swap(&exe, file, package)?;
+    launch_or_restore(&exe, &backup, || super::restart::launch(&exe, &tray))
+}
+
+fn launch_or_restore(
+    exe: &Path,
+    backup: &Path,
+    launch: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Err(error) = launch() else { return Ok(()) };
+    let failed = exe.with_extension(format!("exe.{}.failed", std::process::id()));
+    move_new(exe, &failed).map_err(|_| {
+        io::Error::other(format!(
+            "Ошибка запуска: {error}. Резервная копия: {}",
+            backup.display()
+        ))
+    })?;
+    if let Err(e) = move_new(backup, exe) {
+        let _ = move_new(&failed, exe);
+        return Err(io::Error::other(format!(
+            "Ошибка отката: {e}. Восстановите {}",
+            backup.display()
+        )));
+    }
+    let _ = fs::remove_file(failed);
+    Err(io::Error::other(format!(
+        "Запуск не удался: {error}. Прежняя версия восстановлена."
+    )))
 }
 
 fn swap(exe: &Path, file: TempPath, package: &Package) -> io::Result<PathBuf> {
-    // Recheck the bytes on disk after the confirmation delay. Deny writers
+    // Recheck the bytes on disk before the swap. Deny writers
     // while allowing the verified file to be renamed on the same volume.
     if fs::symlink_metadata(&file)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -191,6 +221,20 @@ mod tests {
             size: data.len() as u64,
             digest: Some(format!("sha256:{hash}")),
         }
+    }
+
+    #[test]
+    fn failed_restart_restores_only_the_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Luce Core.exe");
+        let backup = dir.path().join("Core.bak");
+        let config = dir.path().join("config.json");
+        fs::write(&exe, b"new").unwrap();
+        fs::write(&backup, b"old").unwrap();
+        fs::write(&config, b"settings").unwrap();
+        assert!(launch_or_restore(&exe, &backup, || Err(io::Error::other("test"))).is_err());
+        assert_eq!(fs::read(exe).unwrap(), b"old");
+        assert_eq!(fs::read(config).unwrap(), b"settings");
     }
 
     #[test]

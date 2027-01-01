@@ -1,6 +1,8 @@
 use serde::Deserialize;
 #[cfg(feature = "portable")]
 pub mod package;
+#[cfg(feature = "portable")]
+pub mod restart;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
