@@ -6,7 +6,7 @@
 
 Мониторинг Windows, уведомления в Telegram и файловый менеджер **Luce Explorer** в одном портативном приложении.
 
-**[Скачать 1.4.0 Beta с Explorer · Windows x64](https://github.com/zetrale/luce-core/releases/download/1.4.0-beta/Luce-Core-1.4.0-windows-x64.exe)** · [Все версии](https://github.com/zetrale/luce-core/releases) · [Сообщить об ошибке](https://github.com/zetrale/luce-core/issues)
+**[Скачать 1.4.1 с Explorer · Windows x64](https://github.com/zetrale/luce-core/releases/download/1.4.1/Luce-Core-1.4.1-windows-x64.exe)** · [Все версии](https://github.com/zetrale/luce-core/releases) · [Сообщить об ошибке](https://github.com/zetrale/luce-core/issues)
 
 [Быстрый старт](#быстрый-старт) · [Luce Explorer](#luce-explorer) · [Мониторинг](#мониторинг) · [Telegram](#telegram) · [Сборка](docs/build.md)
 
@@ -16,7 +16,7 @@
 
 ## Быстрый старт
 
-1. Сохраните [EXE из выпуска 1.4.0 Beta](https://github.com/zetrale/luce-core/releases/tag/1.4.0-beta) в постоянную папку с правом записи, например `C:\Tools\Luce Core`.
+1. Сохраните [EXE из выпуска 1.4.1](https://github.com/zetrale/luce-core/releases/tag/1.4.1) в постоянную папку с правом записи, например `C:\Tools\Luce Core`.
 2. Запустите файл. На главной видны состояние ПК, число дней без критических сбоев и последние события. Крестик закрывает окно, мониторинг продолжается в трее.
 3. Чтобы открыть файловый менеджер, выберите **Luce Explorer → Открыть Luce Explorer**. Core распакует его в `Modules\Luce Explorer` рядом с собой.
 
@@ -86,7 +86,7 @@
 
 ## Обновления и перенос
 
-Оба приложения обновляются одним пакетом через Core. Автоматическая проверка предлагает стабильные выпуски с более высоким номером. Бета-версии доступны вручную в [GitHub Releases](https://github.com/zetrale/luce-core/releases).
+Оба приложения обновляются одним пакетом через Core. Начиная с 1.4.1 нажмите **Скачать и обновить** в Core. После проверки пакета Core перезапустится сам. Автоматическая проверка предлагает стабильные выпуски с более высоким номером. Бета-версии доступны вручную в [GitHub Releases](https://github.com/zetrale/luce-core/releases).
 
 Для переноса сохраните `config.json`, `status.json` и папку `Modules\Luce Explorer\Luce Profile`. В `config.json` есть токен устройства. Не публикуйте файлы настроек и состояния в отчётах об ошибках.
 

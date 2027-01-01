@@ -5,4 +5,4 @@ members = ["apps/luce-core"]
 exclude = ["apps/luce-explorer"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.4.1"

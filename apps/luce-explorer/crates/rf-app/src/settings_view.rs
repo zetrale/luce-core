@@ -2259,7 +2259,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 }
                 body.extend(build_sub(sub, p, &s, cx));
                 if sub != Sub::About {
-                    body.push(reset_card(p, sub));
+                    body.push(page_reset_button(sub));
                 }
                 (title, body)
             }
@@ -2458,17 +2458,32 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     out
 }
 
-/// "Reset this page to default" (issue 2143): one card at the end of a sub-page, and the "reset all" on the backup page.
-/// The confirmation names what resets and what stays; the reset itself goes through `settings::update`, so the file, the
-/// dock process, DirectLook and the icon caches follow the usual path and everything the option allows applies at once.
-fn reset_card(p: &Palette, sub: Sub) -> AnyElement {
-    card(
-        p,
-        L::RotateCcw,
-        t!("Bu sayfayı varsayılanlara döndür"),
-        Some(t!("Bu sayfadaki ayarlar ilk kurulduğundaki değerlerine döner; diğer sayfaların ayarları ve dil aynen kalır. Etiketleriniz, sık kullanılanlarınız ve açık sekmeleriniz de kalır.")),
-        button("reset-page", p, t!("Sıfırla…"), move |window, cx| confirm_reset(sub, window, cx)),
-    )
+/// Keep the page reset separate from the settings it affects.
+fn page_reset_button(sub: Sub) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_end()
+        .mt(px(12.))
+        .child(
+            div()
+                .id("reset-page")
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .bg(rgb(0xb52832))
+                .text_color(rgb(0xffffff))
+                .text_sm()
+                .cursor_pointer()
+                .tab_index(0)
+                .hover(|s| s.bg(rgb(0xce3440)))
+                .active(|s| s.bg(rgb(0x921f28)))
+                .child(t!("Bu sayfayı sıfırla"))
+                .on_click(move |_, window, cx| confirm_reset(sub, window, cx)),
+        )
+        .into_any_element()
 }
 
 /// The reset-all card (issue 2143), on the backup page next to export and import.
@@ -5419,53 +5434,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             |s, v| s.interface_icons = v,
         ),
     )));
-    // the theme folder: colours and icons of the user's own (issues 93 and 94)
-    let themes = crate::themes::list();
-    let cur_theme = s.theme_folder.clone();
-    let none = t!("Yok").to_string();
-    let shown_theme = if cur_theme.is_empty() { none.clone() } else { cur_theme.clone() };
-    v.push((ag(AppearanceGroup::Theme), card(
-        p,
-        L::Palette,
-        t!("Kurulu tema"),
-        Some(t!("Ayar klasöründeki themes içinden bir klasör: theme.toml renkleri, icons klasörü simgeleri değiştirir. Biçimi GitHub'da docs/themes.md'de.")),
-        select_box("theme-folder", p, shown_theme, move |_| {
-            std::iter::once(String::new())
-                .chain(themes.iter().cloned())
-                .map(|name| {
-                    let label = if name.is_empty() { none.clone() } else { name.clone() };
-                    Choice::new(label, name == cur_theme, move |_, cx| {
-                        let n = name.clone();
-                        crate::theme_bundle::select(n, cx)
-                    })
-                })
-                .collect()
-        }),
-    )));
-    // file names coloured by their type, with the theme folder's [[file_colors]] (issue 2324)
-    v.push((ag(AppearanceGroup::Theme), card(
-        p,
-        L::FileType,
-        t!("Dosya adlarını türüne göre renklendir"),
-        Some(t!("Dosya adı, tema klasörünün theme.toml dosyasında uzantısına verdiği rengi alır ([[file_colors]], GitHub'da docs/themes.md). Klasörler olağan renginde kalır.")),
-        sw("file-type-colors", p, s.file_type_colors, |s, v| s.file_type_colors = v),
-    )));
-    // separate theme icon for empty local folders (`icons\folder-empty`, issue 3583)
-    v.push((ag(AppearanceGroup::Theme), card(
-        p,
-        L::Folder,
-        t!("Boş klasörler için ayrı tema simgesi kullan"),
-        Some(t!("Açıkken, seçili tema klasöründeki icons\\folder-empty simgesi boş yerel klasörlerde kullanılır.")),
-        sw("theme-empty-folder-icon", p, s.theme_empty_folder_icon, |s, v| s.theme_empty_folder_icon = v),
-    )));
-    v.push((ag(AppearanceGroup::Theme), link_row(p, "open-themes", L::FolderOpen, t!("Tema klasörlerini aç"), None, |_, _| {
-        if let Some(d) = crate::themes::dir() {
-            let _ = std::fs::create_dir_all(&d);
-            std::thread::spawn(move || {
-                let _ = rf_win::shell::open(&d);
-            });
-        }
-    })));
     // font (issue 45: any font installed on this PC, like macOS SettingsAppearance)
     let current_font = s.font.clone().unwrap_or_default();
     let font_label = if current_font.is_empty() { t!("Varsayılan").to_string() } else { current_font.clone() };

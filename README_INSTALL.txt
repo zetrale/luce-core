@@ -1,7 +1,7 @@
 Luce Core для Windows x64
 
 1. Откройте https://github.com/zetrale/luce-core/releases
-2. Для версии со встроенным Luce Explorer выберите 1.4.0 Beta и скачайте Luce-Core-1.4.0-windows-x64.exe.
+2. Для версии со встроенным Luce Explorer выберите 1.4.1 и скачайте Luce-Core-1.4.1-windows-x64.exe.
 3. Сохраните EXE в постоянной папке с правом записи и запустите.
 4. Выберите Luce Explorer → Открыть Luce Explorer. Замена Проводника Windows необязательна.
 
