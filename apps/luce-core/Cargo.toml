@@ -39,6 +39,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
 ] }
 
+[dev-dependencies]
+# Compile Explorer's actual folder handlers in the Windows interoperability tests.
+anyhow = "1"
+log = "0.4"
+
 [build-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"], optional = true }
 winresource = "0.1"

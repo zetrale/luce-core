@@ -198,20 +198,32 @@ fn change(keys: [&str; 3], path: &Path, action: Change) -> io::Result<()> {
     if unsafe { CommitTransaction(tx.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
 }
+
+#[cfg(all(test, feature = "portable"))]
+#[allow(dead_code)]
+#[path = "../../../../luce-explorer/crates/rf-app/src/luce_folders.rs"]
+mod explorer_handlers;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "portable")]
     #[test]
+    fn same_handlers_in_both_apps() {
+        let path = Path::new(r"C:\Мои программы\Luce Explorer.exe");
+        let (names, cmds) = explorer_handlers::contract(path.to_str().unwrap());
+        assert_eq!(names, KEYS);
+        assert_eq!(cmds, commands(path).unwrap());
+    }
+    #[cfg(feature = "portable")]
+    #[test]
     #[ignore = "Uses three temporary, non-shell HKCU test keys on Windows"]
     fn isolated_registry_transfer() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("old.exe");
-        let target = dir.path().join("new.exe");
+        let source = dir.path().join("Отдельный Explorer.exe");
+        let target = dir.path().join("Встроенный Explorer.exe");
         std::fs::write(&source, b"old").unwrap();
         std::fs::write(&target, b"new").unwrap();
         let root = format!(
@@ -221,7 +233,10 @@ mod tests {
         let names = ["open", "explore", "win-e"].map(|n| format!(r"{root}\{n}"));
         let keys = names.each_ref().map(String::as_str);
         assert!(CURRENT_USER.open(&root).is_err());
-        change(keys, &source, Change::Enable).unwrap();
+        let toggle = |path: &Path, on| {
+            explorer_handlers::test_toggle(path.to_str().unwrap(), on, keys).unwrap();
+        };
+        toggle(&source, true);
         let check_all = |path: &Path| {
             for (key, cmd) in keys.into_iter().zip(commands(path).unwrap()) {
                 assert!(matches(&CURRENT_USER.open(key).unwrap(), &cmd));
@@ -229,6 +244,13 @@ mod tests {
         };
         check_all(&source);
         change(keys, &source, Change::Transfer(target.clone())).unwrap();
+        check_all(&target);
+        // The standalone copy cannot remove the embedded copy's bindings.
+        toggle(&source, false);
+        check_all(&target);
+        toggle(&target, false);
+        assert!(keys.iter().all(|name| CURRENT_USER.open(*name).is_err()));
+        change(keys, &target, Change::Enable).unwrap();
         check_all(&target);
         change(keys, &target, Change::Transfer(source.clone())).unwrap();
         check_all(&source);
@@ -242,6 +264,7 @@ mod tests {
         drop(last);
         check_all(&source);
         change(keys, &source, Change::Disable).unwrap();
+        assert!(keys.iter().all(|name| CURRENT_USER.open(*name).is_err()));
         CURRENT_USER.remove_tree(&root).unwrap();
     }
     #[test]

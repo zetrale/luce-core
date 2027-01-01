@@ -116,6 +116,19 @@ pub(crate) fn set(on: bool) {
     }
 }
 
+// Core compiles these adapters only in its cross-application tests.
+#[cfg(test)]
+pub(crate) fn contract(exe: &str) -> ([&'static str; 3], [String; 3]) {
+    (PATHS, commands(exe))
+}
+
+#[cfg(test)]
+pub(crate) fn test_toggle(exe: &str, on: bool, keys: [&str; 3]) -> Result<()> {
+    ensure!(keys.iter().all(|k| k.starts_with(r"Software\LuceCoreTest-")));
+    let mapped = |p: &str| keys[PATHS.iter().position(|&name| name == p).unwrap()];
+    apply(exe, on, |p| read(mapped(p)), |p, cmd, add| change(mapped(p), cmd, add))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
