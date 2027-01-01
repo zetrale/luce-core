@@ -31,7 +31,9 @@ pub struct Item {
 }
 fn post(c: &Config, op: &str, body: Value) -> Result<List, String> {
     let url = format!("{}/devices/{op}", c.server_url.trim_end_matches('/'));
-    let res = crate::network::build_http_agent(3, 4)
+    static HTTP: std::sync::LazyLock<ureq::Agent> =
+        std::sync::LazyLock::new(|| crate::network::build_http_agent(3, 4));
+    let res = HTTP
         .post(&url)
         .set("X-Device-Token", &c.device_token)
         .send_json(body)
@@ -190,11 +192,23 @@ impl View {
         });
     }
     pub fn tick(&mut self, c: &Config) {
-        if let Some(Ok(result)) = self.rx.as_ref().map(|r| r.try_recv()) {
+        let result = match self.rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Some(Err("Запрос прерван. Повторите попытку.".into()))
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
             self.rx = None;
             match result {
-                Ok(data) => {
+                Ok(mut data) => {
                     self.error.clear();
+                    if !data.approved {
+                        data.items.clear();
+                        self.waiting.clear();
+                        self.started = None;
+                    }
                     self.waiting.retain(|id, prev| {
                         let Some(i) = data.items.iter().find(|i| &i.id == id) else {
                             return false;
@@ -232,6 +246,12 @@ impl View {
                     self.list = data;
                 }
                 Err(e) => {
+                    if self.op == "refresh" {
+                        for (id, _) in self.waiting.drain() {
+                            self.states.remove(&id);
+                        }
+                        self.started = None;
+                    }
                     self.error = if self.op == "disable" {
                         format!("{e} Передача с ПК остановлена. Повторите отзыв доступа или отзовите его в Telegram.")
                     } else {
@@ -268,6 +288,29 @@ impl View {
             self.request(c, "list", "");
         }
     }
+}
+
+#[test]
+fn disconnected_worker_releases_refresh_and_revocation_clears_data() {
+    let mut v = View::default();
+    let (tx, rx) = mpsc::channel();
+    v.rx = Some(rx);
+    v.op = "refresh".into();
+    v.waiting.insert("pc".into(), 12);
+    v.busy = true;
+    drop(tx);
+    v.tick(&Config::default());
+    assert!(!v.busy && !v.error.is_empty() && v.rx.is_none());
+    let (tx, rx) = mpsc::channel();
+    v.rx = Some(rx);
+    let list = serde_json::from_value(json!({"approved":false, "items":[{
+        "id":"pc","name":"Remote","local":false,"online":true,"seen":1,
+        "minutes":1,"silent":false,"updated":12
+    }]}))
+    .unwrap();
+    tx.send(Ok(list)).unwrap();
+    v.tick(&Config::default());
+    assert!(v.list.items.is_empty());
 }
 
 #[test]

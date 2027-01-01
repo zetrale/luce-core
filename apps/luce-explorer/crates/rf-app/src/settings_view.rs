@@ -10426,14 +10426,21 @@ mod search_tests {
         assert_eq!(titles("şeffaf"), vec!["Düz Dock (camsız)"]);
     }
 
-    /// Issue 4694: "weather" found the whole "Start, search, weather" page through its blurb, in page order, with the one weather
-    /// setting at the bottom. The settings that name the words themselves come first; the page's others still follow.
+    /// Rank a title match before matches on a visible page's name.
+    #[test]
+    fn russian_folder_switch_keeps_its_search_aliases() {
+        let row = Found { title: "Открывать папки и Win+E в Luce Explorer".into(), desc: None, sub: Sub::WindowsExplorer, expander: None, experimental: false, keys: String::new(), choices: Vec::new() };
+        for query in ["заменить проводник", "default file explorer"] {
+            assert_eq!(matching(vec![row.clone()], query).len(), 1, "{query}");
+        }
+    }
+
     #[test]
     fn a_setting_that_names_the_words_comes_before_those_its_page_names() {
-        let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::DockLeft, expander: None, experimental: false, keys: String::new(), choices: Vec::new() };
-        let all = vec![f("Başlat düğmesi"), f("Arama kutusu"), f("Hava durumu şehri")];
-        let titles = matching(all, "weather").into_iter().map(|f| f.title).collect::<Vec<_>>();
-        assert_eq!(titles.first().map(String::as_str), Some("Hava durumu şehri"), "{titles:?}");
+        let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::AppearanceTheme, expander: None, experimental: false, keys: String::new(), choices: Vec::new() };
+        let all = vec![f("Kontrast"), f("Arka plan"), f("Tema")];
+        let titles = matching(all, "tema").into_iter().map(|f| f.title).collect::<Vec<_>>();
+        assert_eq!(titles.first().map(String::as_str), Some("Tema"), "{titles:?}");
         assert_eq!(titles.len(), 3, "the page's other settings are still found: {titles:?}");
     }
 
@@ -10444,10 +10451,10 @@ mod search_tests {
         let f = |title: &str, sub: Sub| Found { title: title.into(), desc: None, sub, expander: None, experimental: false, keys: String::new(), choices: Vec::new() };
         let all = vec![f("İmleç hareket bulanıklığı", Sub::HyperMouse), f("Sallayınca imleci büyüt", Sub::HyperMouse), f("Akıcı kaydırma", Sub::Scrolling), f("Klavye kısayolları", Sub::Shortcuts)];
         let titles = |q: &str| matching(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
-        assert_eq!(titles("HyperMouse"), vec!["İmleç hareket bulanıklığı", "Sallayınca imleci büyüt"]);
-        assert_eq!(titles("hyper mouse"), vec!["İmleç hareket bulanıklığı", "Sallayınca imleci büyüt"]);
-        // the blurb of the page counts: its words find the page's settings
-        assert!(titles("sallayınca büyüyen").contains(&"İmleç hareket bulanıklığı".to_string()));
+        assert!(titles("HyperMouse").is_empty());
+        assert!(titles("hyper mouse").is_empty());
+        assert!(titles("sallayınca büyüyen").is_empty());
+        assert_eq!(titles("Ctrl+tekerlek"), vec!["Akıcı kaydırma"]);
         // "Mouse and touchpad" is the page's English name (M20): a setting on it is found by it and by "fare" in Turkish
         assert_eq!(titles("fare ve dokunmatik yüzey"), vec!["Akıcı kaydırma"]);
         assert!(titles("mouse").contains(&"Akıcı kaydırma".to_string()));
@@ -10661,7 +10668,7 @@ mod search_tests {
     // Linux has no Dock settings entries to search (#5071).
     #[cfg(windows)]
     #[test]
-    fn the_dock_page_follows_the_look_page_and_the_search_finds_every_dock_setting_on_it() {
+    fn dock_rows_are_searchable_only_when_their_page_is_available() {
         crate::dock_page::while_turkish(|| {
             assert_eq!(crate::settings_nav::cat_of(Sub::DockGeneral), Cat::Shell, "the Dock is in Dock and shell");
             for p in [Palette::light(), Palette::dark()] {
@@ -10682,11 +10689,12 @@ mod search_tests {
                         // searched by its own title, and by a word of its description, it is found and opens the Dock page
                         let hits = matching(noted.clone(), e.title);
                         // (on its island's own sub-page: the Dock's settings are split by island)
-                        assert!(hits.iter().any(|f| f.title == e.title && f.sub == e.section.sub()), "{} is not found by its title on its island's page", e.field);
+                        let visible = crate::settings_nav::on_this_system(e.section.sub());
+                        assert_eq!(hits.iter().any(|f| f.title == e.title && f.sub == e.section.sub()), visible, "{}", e.field);
                         if let Some(d) = e.desc {
                             // (the program's own name tells no row apart)
                             let word = d.split_whitespace().find(|w| w.chars().count() > 6 && *w != "rustyfiles").unwrap_or(d);
-                            assert!(matching(noted.clone(), word).iter().any(|f| f.title == e.title), "{} is not found by `{word}`", e.field);
+                            assert_eq!(matching(noted.clone(), word).iter().any(|f| f.title == e.title && f.sub == e.section.sub()), visible, "{}: {word}", e.field);
                         }
                     }
                     // (and the Dock's glass rows on the Glass page, design 1.2.2: M15)
@@ -10720,7 +10728,7 @@ mod desktop_page_tests {
     // Linux has no desktop settings entries to search (#5071).
     #[cfg(windows)]
     #[test]
-    fn the_desktop_page_follows_the_dock_page_and_the_search_finds_every_desktop_setting_on_it() {
+    fn the_removed_desktop_page_is_not_exposed_by_search() {
         crate::dock_page::while_turkish(|| {
             assert_eq!(crate::settings_nav::cat_of(Sub::Desktop), Cat::Shell, "the desktop is in Dock and shell, beside the Dock");
             for p in [Palette::light(), Palette::dark()] {
@@ -10731,7 +10739,7 @@ mod desktop_page_tests {
                     assert_eq!(noted.len(), entries.len(), "one card per entry, none dropped and none twice");
                     for e in &entries {
                         let hits = matching(noted.clone(), e.title);
-                        assert!(hits.iter().any(|f| f.title == e.title && f.sub == Sub::Desktop), "{} is not found by its title", e.field);
+                        assert!(hits.is_empty(), "{} must stay hidden", e.field);
                     }
                 }
             }
@@ -11281,8 +11289,7 @@ mod placement_tests {
     fn the_settings_people_looked_for_elsewhere_are_on_the_sub_page_they_belong_to() {
         let on = |func: &str, title: &str| sub_in_source(func, title);
         // (design 1.9, M20: the keys that work everywhere on a page of their own, a key of the file list with the keys)
-        assert_eq!(on("actions", "Win+V ile rustyfiles pano geçmişini aç").as_deref(), Some("ShortcutsGlobal"));
-        assert_eq!(on("actions", "Win+. ile rustyfiles emoji panelini aç").as_deref(), Some("ShortcutsGlobal"));
+        assert!(!crate::settings_nav::on_this_system(crate::settings_nav::Sub::ShortcutsGlobal));
         assert_eq!(on("actions", "Backspace ile üst klasöre git"), None, "a key of the file list stays on Shortcuts in rustyfiles");
         // Discord, Dugl: the context menu's switches are with the context menu now, not among the tabs
         assert_eq!(on("general", "Tüm komutları göster").as_deref(), Some("ContextMenu"));
@@ -11433,11 +11440,12 @@ mod no_value_hides_tests {
     /// dimmed while rustyfiles is not the default file manager.
     #[test]
     fn the_archives_page_leaves_no_row_out_by_a_value() {
-        for func in ["files", "advanced"] {
-            for part in parts_of(fn_body(VIEW, func), "FilesArchives") {
-                assert_eq!(value_hidden_rows(part), Vec::<String>::new(), "fn {func}");
-            }
+        let parts = parts_of(fn_body(VIEW, "files"), "FilesArchives");
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            assert_eq!(value_hidden_rows(part), Vec::<String>::new());
         }
+        assert!(!fn_body(VIEW, "advanced").contains("Sub::FilesArchives"));
         assert!(!fn_body(VIEW, "advanced").contains("dfm_on.then("));
     }
 
@@ -11512,7 +11520,8 @@ mod no_value_hides_tests {
         }
         assert!(!fn_body(VIEW, "appearance").contains("v.insert("), "no row is put in by a value");
         assert!(!fn_body(VIEW, "backdrop_card").contains(".when(s.backdrop_in_use() == BackdropPref::Solid"), "ClearType is always made");
-        let order: Vec<usize> = ["glass_preset_card(p, s)", "backdrop_card(p, s)", "\"menu-material\"", "hyperglass_tuning(p, s, cx)"]
+        assert!(!fn_body(VIEW, "appearance").contains("glass_preset_card(p, s)"));
+        let order: Vec<usize> = ["backdrop_card(p, s)", "\"menu-material\"", "hyperglass_tuning(p, s, cx)"]
             .iter()
             .map(|r| fn_body(VIEW, "appearance").find(r).unwrap_or_else(|| panic!("{r}")))
             .collect();

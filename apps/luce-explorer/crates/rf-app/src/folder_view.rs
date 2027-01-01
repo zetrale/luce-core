@@ -2842,6 +2842,15 @@ impl SelectionSummaryCache {
     }
 }
 
+impl Drop for FolderView {
+    fn drop(&mut self) {
+        // Worker jobs retain an Arc to their batch even after the tab disappears.
+        for (batch, _) in &self.size_batches {
+            batch.cancel();
+        }
+    }
+}
+
 impl EventEmitter<FolderEvent> for FolderView {}
 
 impl Focusable for FolderView {
@@ -10699,7 +10708,10 @@ impl FolderView {
                 let more = this
                     .update(cx, |v, cx| {
                         let (mut changed, mut finished) = (false, false);
-                        for (b, dirs) in &v.size_batches {
+                        v.size_batches.retain(|(b, dirs)| {
+                            // Only retire a batch that was complete BEFORE reading its
+                            // rows. A worker may finish while those rows are sampled.
+                            let complete = b.finished();
                             for (i, d) in dirs.iter().enumerate() {
                                 let now = DirSize::from(b.state(i));
                                 if v.folder_sizes.get(d) != Some(&now) {
@@ -10708,11 +10720,9 @@ impl FolderView {
                                     changed = true;
                                 }
                             }
-                        }
-                        // (a batch that ends with the very sizes shown from the start changes nothing above, and they still have
-                        // to go into the entries)
-                        finished |= v.size_batches.iter().any(|(b, _)| b.finished());
-                        v.size_batches.retain(|(b, _)| !b.finished());
+                            finished |= complete;
+                            !complete
+                        });
                         if changed {
                             v.push_hover_size(cx);
                         }

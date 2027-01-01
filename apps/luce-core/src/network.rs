@@ -2,6 +2,7 @@ use crate::config::{append_log, Config};
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +31,8 @@ pub fn build_http_agent(connect_secs: u64, io_secs: u64) -> ureq::Agent {
         .build()
 }
 
+static DEFAULT_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| build_http_agent(12, 15));
+
 pub fn post_json_retry(
     url: &str,
     device_token: Option<&str>,
@@ -38,13 +41,12 @@ pub fn post_json_retry(
 ) -> Result<ureq::Response, Box<ureq::Error>> {
     let total_attempts = attempts.max(1);
     for attempt in 1..=total_attempts {
-        let agent = build_http_agent(12, 15);
-        let mut req = agent.post(url);
+        let mut req = DEFAULT_HTTP.post(url);
         if let Some(token) = device_token {
             req = req.set("X-Device-Token", token);
         }
 
-        match req.send_json(payload.clone()) {
+        match req.send_json(&payload) {
             Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
             Ok(resp) => return Err(Box::new(ureq::Error::Status(resp.status(), resp))),
             Err(ureq::Error::Status(code, resp)) => {
@@ -64,8 +66,7 @@ pub fn post_json_retry(
 pub fn get_retry(url: &str, attempts: usize) -> Result<ureq::Response, Box<ureq::Error>> {
     let total_attempts = attempts.max(1);
     for attempt in 1..=total_attempts {
-        let agent = build_http_agent(12, 15);
-        match agent.get(url).call() {
+        match DEFAULT_HTTP.get(url).call() {
             Ok(resp) if (200..300).contains(&resp.status()) => return Ok(resp),
             Ok(resp) => return Err(Box::new(ureq::Error::Status(resp.status(), resp))),
             Err(ureq::Error::Status(code, resp)) => {

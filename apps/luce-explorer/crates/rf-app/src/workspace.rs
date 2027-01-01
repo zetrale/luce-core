@@ -5553,6 +5553,7 @@ impl Workspace {
             crate::prompt::current(window, cx),
             crate::prop_chooser::overlay(window, cx),
             crate::torrent_choice::overlay(window, cx),
+            crate::organizer::overlay(window, cx),
             crate::conflict_dialog::current(window, cx),
             // (bulk rename as a window of its own: this window only dims itself)
             self.bulk_window.map(crate::prompt::veil),

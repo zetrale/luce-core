@@ -149,6 +149,8 @@ struct LuceApp {
     shared: Arc<Mutex<UiShared>>,
     status: RuntimeStatus,
     logs: Vec<String>,
+    logs_checked: Option<Instant>,
+    logs_stamp: Option<(u64, std::time::SystemTime)>,
     last_refresh: Instant,
     active_tab: Tab,
     explorer: explorer::Launcher,
@@ -211,7 +213,6 @@ impl LuceApp {
         let weekday = cfg.weekday as usize;
 
         let status = load_status(&status_path);
-        let logs = read_recent_logs(&log_path, 200);
         let edit_device_name = cfg.device_name.clone();
         let edit_heartbeat_str = cfg.heartbeat_interval_minutes.to_string();
         let edit_sentinel_str = cfg.sentinel_check_seconds.to_string();
@@ -240,7 +241,7 @@ impl LuceApp {
             .clone()
             .filter(|s| !s.starts_with("В разделе «Временные файлы»"))
             .map(|s| {
-                let ok = !s.starts_with("Не удалось");
+                let ok = !s.contains("Не удалось");
                 (s, ok)
             });
         let cfg_for_bg = cfg.clone();
@@ -281,7 +282,9 @@ impl LuceApp {
             log_path,
             shared,
             status,
-            logs,
+            logs: Vec::new(),
+            logs_checked: None,
+            logs_stamp: None,
             last_refresh: Instant::now(),
             section: 0,
             restart: false,
@@ -400,6 +403,12 @@ impl LuceApp {
             if st.active_cleanup.is_some() {
                 return;
             }
+            if matches!(kind, CleanupKind::Run(plan) if plan.files.contains(&true))
+                && st.scan.is_none()
+            {
+                st.cleanup_result = Some(("Сначала обновите объём файлов.".into(), false));
+                return;
+            }
             st.active_cleanup = Some(kind);
             if kind == CleanupKind::Scan {
                 st.scan = None;
@@ -449,13 +458,23 @@ impl LuceApp {
             }) {
                 append_log(&log_path, &format!("Ошибка записи status.json: {e}"));
             }
+            {
+                let mut st = shared.lock().unwrap();
+                st.active_cleanup = Some(CleanupKind::Scan);
+                st.cleanup_result = Some((result, is_ok));
+                st.scan = None;
+            }
+            let fresh = scan_cache();
             let mut st = shared.lock().unwrap();
-            if matches!(kind,CleanupKind::Run(plan) if plan.bin) {
-                if let Some(scan) = &mut st.scan {
-                    scan.bin_bytes = None;
+            match fresh {
+                Ok(scan) => st.scan = Some(scan),
+                Err(error) => {
+                    if let Some((msg, ok)) = &mut st.cleanup_result {
+                        msg.push_str(&format!("\nНе удалось обновить объём. {error}"));
+                        *ok = false;
+                    }
                 }
             }
-            st.cleanup_result = Some((result, is_ok));
             st.active_cleanup = None;
         });
         if matches!(kind, CleanupKind::Run(_)) {
@@ -661,6 +680,24 @@ impl LuceApp {
         self.shared.lock().unwrap().win_toast_sent_at = Some(Instant::now());
     }
 
+    fn refresh_logs(&mut self) {
+        if self
+            .logs_checked
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.logs_checked = Some(Instant::now());
+        let stamp = fs::metadata(&self.log_path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if stamp.is_some() && self.logs_stamp == stamp {
+            return;
+        }
+        self.logs = read_recent_logs(&self.log_path, 200);
+        self.logs_stamp = stamp.filter(|(len, _)| *len == 0 || !self.logs.is_empty());
+    }
+
     fn clear_logs_and_errors(&mut self) {
         if let Err(e) = fs::write(&self.log_path, "")
             .and_then(|_| edit_status(&self.status_path, |s| s.errors_sent_count = 0))
@@ -669,14 +706,16 @@ impl LuceApp {
             return;
         }
         self.logs.clear();
+        self.logs_stamp = None;
         self.status.errors_sent_count = 0;
         self.logs_notice = "Логи и счётчик ошибок очищены".to_string();
     }
 
     fn save_logs_to_desktop(&mut self) {
-        let desktop_dir = std::env::var("USERPROFILE")
-            .map(|p| PathBuf::from(p).join("Desktop"))
-            .unwrap_or_else(|_| get_app_dir());
+        let Some(desktop_dir) = dirs::desktop_dir() else {
+            self.logs_notice = "Не удалось определить папку рабочего стола".into();
+            return;
+        };
 
         let filename = format!(
             "luce-core-logs-{}.txt",
@@ -1664,7 +1703,6 @@ impl LuceApp {
 
         if self.last_refresh.elapsed() >= Duration::from_secs(1) {
             self.status = load_status(&self.status_path);
-            self.logs = read_recent_logs(&self.log_path, 200);
             self.last_refresh = Instant::now();
         }
 
@@ -2021,6 +2059,7 @@ impl LuceApp {
                 Tab::Explorer => self.explorer.show(ui, p),
 
                 Tab::Logs => {
+                    self.refresh_logs();
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Журнал")
@@ -2801,6 +2840,36 @@ mod tests {
         assert_eq!(driver_summary(&st), ("Доступно обновление", true));
     }
 }
+#[cfg(feature = "portable")]
+#[test]
+fn logs_refresh_only_when_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = LuceApp::new(
+        &ctx,
+        Config {
+            check_updates_enabled: false,
+            ..Default::default()
+        },
+    );
+    app.log_path = dir.path().join("test.log");
+    fs::write(&app.log_path, "first\n").unwrap();
+    app.refresh_logs();
+    assert_eq!(app.logs, ["first"]);
+    let ptr = app.logs.as_ptr();
+    app.logs_checked = None;
+    app.refresh_logs();
+    assert_eq!(ptr, app.logs.as_ptr());
+    fs::write(&app.log_path, "first\nsecond\n").unwrap();
+    app.logs_checked = None;
+    app.refresh_logs();
+    assert_eq!(app.logs.len(), 2);
+    fs::remove_file(&app.log_path).unwrap();
+    app.logs_checked = None;
+    app.refresh_logs();
+    assert!(app.logs.is_empty());
+}
+
 #[test]
 fn both_themes_render_all_pages() {
     for light in [false, true] {

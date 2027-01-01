@@ -620,7 +620,8 @@ fn dir_mtime(dir: &Path) -> Option<SystemTime> {
 
 impl FolderSizeCache {
     pub fn new(capacity: usize) -> Self {
-        Self { map: Mutex::new(HashMap::new()), seq: AtomicU64::new(1), capacity: capacity.max(16), dirty: Mutex::new(false), dirty_cv: Condvar::new() }
+        let capacity = capacity.max(16);
+        Self { map: Mutex::new(HashMap::new()), seq: AtomicU64::new(capacity as u64), capacity, dirty: Mutex::new(false), dirty_cv: Condvar::new() }
     }
 
     fn mark_dirty(&self) {
@@ -655,16 +656,22 @@ impl FolderSizeCache {
     }
 
     fn insert_at(&self, dir: &Path, size: FolderSize, mtime: Option<SystemTime>) {
+        let k = key(dir);
         {
             let mut map = self.map.lock();
-            if map.len() >= self.capacity {
+            if let Some(old) = map.get_mut(&k) {
+                if !old.provisional && old.mtime == mtime && old.size == size {
+                    old.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            } else if map.len() >= self.capacity {
                 // Evict the older half.
                 let mut seqs: Vec<u64> = map.values().map(|e| e.seq).collect();
-                seqs.sort_unstable();
-                let cut = seqs[seqs.len() / 2];
+                let mid = seqs.len() / 2 - 1;
+                let cut = *seqs.select_nth_unstable(mid).1;
                 map.retain(|_, e| e.seq > cut);
             }
-            map.insert(key(dir), CacheEntry { mtime, size, seq: self.seq.fetch_add(1, Ordering::Relaxed), provisional: false });
+            map.insert(k, CacheEntry { mtime, size, seq: self.seq.fetch_add(1, Ordering::Relaxed), provisional: false });
         }
         self.mark_dirty();
     }
@@ -673,8 +680,7 @@ impl FolderSizeCache {
     pub fn invalidate(&self, dir: &Path) {
         let k = key(dir);
         let prefix = format!("{k}\\");
-        self.map.lock().retain(|p, _| *p != k && !p.starts_with(&prefix));
-        self.mark_dirty();
+        self.remove_matching(|p| *p == k || p.starts_with(&prefix));
     }
 
     /// Forgets `dir`, every cached folder below it and each folder above it (only their own entries: a folder beside them keeps its
@@ -683,7 +689,17 @@ impl FolderSizeCache {
         let k = key(dir);
         let prefix = format!("{k}\\");
         let above: Vec<String> = dir.ancestors().skip(1).map(key).collect();
-        self.map.lock().retain(|p, _| *p != k && !p.starts_with(&prefix) && !above.contains(p));
+        self.remove_matching(|p| *p == k || p.starts_with(&prefix) || above.contains(p));
+    }
+
+    fn remove_matching(&self, mut remove: impl FnMut(&String) -> bool) {
+        let mut map = self.map.lock();
+        let before = map.len();
+        map.retain(|p, _| !remove(p));
+        if before == map.len() {
+            return;
+        }
+        drop(map);
         self.mark_dirty();
     }
 
@@ -761,11 +777,11 @@ impl FolderSizeCache {
         let mut taken = 0;
         // rows are oldest first: when there are more than fit, the newest ones are kept
         let skip = rows.len().saturating_sub(self.capacity.saturating_sub(map.len()));
-        for (k, size) in rows.into_iter().skip(skip) {
+        for (rank, (k, size)) in rows.into_iter().skip(skip).enumerate() {
             if let std::collections::hash_map::Entry::Vacant(v) = map.entry(k) {
-                // below everything measured in this run (those start at 1), so the next
-                // eviction takes these first
-                v.insert(CacheEntry { mtime: None, size, seq: 0, provisional: true });
+                // Keep the saved order below this run's entries. Equal ranks
+                // would evict the entire restored cache on the first miss.
+                v.insert(CacheEntry { mtime: None, size, seq: rank as u64, provisional: true });
                 taken += 1;
             }
         }
@@ -1256,6 +1272,30 @@ mod tests {
         assert_eq!(load(&lie), 0, "lying count");
         assert_eq!(FolderSizeCache::default().load_from(&path.with_file_name("missing.bin")), 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn full_cache_keeps_recent_rows_and_skips_redundant_writes() {
+        let path = temp_file("full");
+        let a = FolderSizeCache::new(16);
+        for i in 0..16 {
+            a.insert_at(Path::new(&format!("f{i}")), fs(i), None);
+        }
+        a.save_to(&path, 16).unwrap();
+        let b = FolderSizeCache::new(16);
+        assert_eq!(b.load_from(&path), 16);
+        b.insert_at(Path::new("f0"), fs(0), None);
+        assert_eq!(b.map.lock().len(), 16);
+        *b.dirty.lock() = false;
+        b.insert_at(Path::new("f0"), fs(0), None);
+        b.invalidate(Path::new("absent"));
+        assert!(!*b.dirty.lock());
+        b.insert_at(Path::new("extra"), fs(20), None);
+        assert_eq!(b.map.lock().len(), 9);
+        assert_eq!(b.provisional(Path::new("f15")), Some(fs(15)));
+        assert_eq!(b.last_known(Path::new("f0")), Some(fs(0)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]

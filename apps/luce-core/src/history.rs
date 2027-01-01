@@ -94,10 +94,10 @@ fn report_due(cfg: &Config, h: &History, now: chrono::DateTime<Local>) -> bool {
 }
 pub fn weekly(cfg: &Config, s: &RuntimeStatus, path: &Path) {
     let now = Local::now();
-    let week = now.format("%G-%V").to_string();
     if !report_due(cfg, &s.history, now) {
         return;
     }
+    let week = now.format("%G-%V").to_string();
     let file = path.with_file_name("status.json");
     if edit_status(&file, |s| s.history.attempt = now.timestamp()).is_err() {
         return;

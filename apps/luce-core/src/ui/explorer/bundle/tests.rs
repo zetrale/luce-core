@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn transient_locks_retry_but_corruption_stops_immediately() {
+    let mut attempts = 0;
+    retry_file_access(|| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::Error::from_raw_os_error(5))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    let result = retry_file_access(|| {
+        attempts += 1;
+        Err(io::Error::other("checksum"))
+    });
+    assert!(result.is_err());
+    assert_eq!(attempts, 3);
+}
+
+#[test]
 #[ignore = "Starts two verified Windows builds in a private profile"]
 fn real_explorer_update_and_rollback() {
     use std::process::Command;
@@ -62,7 +83,7 @@ fn real_explorer_update_and_rollback() {
         let alive = child.try_wait().unwrap().is_none();
         let deferred = if i == 0 {
             update_installed_explorer(root.path());
-            wait(&mut update_pending) && verify(&exe, old).is_ok()
+            wait(&mut || update_pending(&exe)) && verify(&exe, old).is_ok()
         } else {
             true
         };
@@ -83,7 +104,7 @@ fn real_explorer_update_and_rollback() {
         assert!(!saved.is_empty());
         match i {
             0 => {
-                assert!(wait(&mut || !update_pending()));
+                assert!(wait(&mut || !update_pending(&exe)));
                 verify(&exe, HASH).unwrap();
                 verify(&backup(&dir, old), old).unwrap();
             }
@@ -95,6 +116,27 @@ fn real_explorer_update_and_rollback() {
         }
         assert_eq!(saved, fs::read(&prefs).unwrap());
     }
+}
+
+#[test]
+fn pending_update_is_visible_to_another_process_only_for_this_copy() {
+    const KEY: &str = "LUCE_TEST_PENDING_EXE";
+    if let Some(path) = std::env::var_os(KEY) {
+        assert!(update_pending(Path::new(&path)));
+        assert!(!update_pending(&Path::new(&path).with_extension("other")));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Встроенный Explorer.exe");
+    let owner = ExitSignal::create(&pending_name(&exe)).unwrap();
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .env(KEY, &exe)
+        .arg("pending_update_is_visible_to_another_process_only_for_this_copy")
+        .status()
+        .unwrap()
+        .success());
+    drop(owner);
+    assert!(!update_pending(&exe));
 }
 
 fn compressed(data: &[u8]) -> Vec<u8> {

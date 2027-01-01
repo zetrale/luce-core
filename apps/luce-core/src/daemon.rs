@@ -303,7 +303,15 @@ pub fn run_daemon(open_ui_on_start: bool) {
         loop {
             let mut status = load_status(&status_path_bg);
             let mut sent_count = 0;
-            let mut status_dirty = false;
+            let mut status_dirty = status.refreshing;
+            let cfg = match load_or_create_config(&cfg_path_bg) {
+                Ok((cfg, _)) => cfg,
+                Err(e) => {
+                    append_log(&log_path_bg, &format!("Ошибка config.json: {e}"));
+                    thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+            };
             if status.refresh_requested {
                 if let Err(e) = edit_status(&status_path_bg, |s| {
                     s.refresh_requested = false;
@@ -319,14 +327,6 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 last_aomei = None;
                 last_uptime = None;
             }
-            let cfg = match load_or_create_config(&cfg_path_bg) {
-                Ok((cfg, _)) => cfg,
-                Err(e) => {
-                    append_log(&log_path_bg, &format!("Ошибка config.json: {e}"));
-                    thread::sleep(Duration::from_secs(30));
-                    continue;
-                }
-            };
             status.refreshing = false;
             // Сразу сообщаем новый интервал, даже если предыдущий был длиннее.
             let settings = (
@@ -340,6 +340,8 @@ pub fn run_daemon(open_ui_on_start: bool) {
                 heartbeat_settings = Some(settings);
             }
             if cfg.device_token.trim().is_empty() {
+                status_dirty |=
+                    status.last_heartbeat.is_some() || status.last_heartbeat_ok.is_some();
                 status.last_heartbeat = None;
                 status.last_heartbeat_ok = None;
             }
@@ -489,7 +491,17 @@ pub fn run_daemon(open_ui_on_start: bool) {
             }
         }
 
-        thread::sleep(Duration::from_millis(25));
+        // Tray callbacks run on this message pump. Wake immediately on input
+        // instead of polling both channels forty times per second while idle.
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+        };
+        let result = unsafe {
+            MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if result == windows_sys::Win32::Foundation::WAIT_FAILED {
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

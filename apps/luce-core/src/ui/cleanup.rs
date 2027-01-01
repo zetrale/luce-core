@@ -247,7 +247,12 @@ impl LuceApp {
                 .rounding(10.)
                 .min_size(egui::vec2(285., 42.));
             let response = ui
-                .add_enabled(!busy && self.plan.enabled(), button)
+                .add_enabled(
+                    !busy
+                        && self.plan.enabled()
+                        && (preview.is_some() || !self.plan.files.contains(&true)),
+                    button,
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.hovered() {
                 ui.painter().rect_stroke(

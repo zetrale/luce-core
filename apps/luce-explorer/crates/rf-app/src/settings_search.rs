@@ -715,6 +715,10 @@ struct Known {
     switches: HashSet<String>,
 }
 
+// Keep the existing multilingual synonyms when the Luce UI uses its own label.
+const FOLDER_KEY: &str = "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın";
+const FOLDER_LABEL: &str = "Открывать папки и Win+E в Luce Explorer";
+
 impl Known {
     fn new() -> Self {
         let t = crate::i18n::t;
@@ -724,6 +728,7 @@ impl Known {
             key.insert(k.to_string(), k);
             key.insert(t(k).to_string(), k);
         }
+        key.insert(FOLDER_LABEL.to_owned(), FOLDER_KEY);
         let mut fields: HashMap<String, Vec<&'static str>> = HashMap::new();
         let mut switches = HashSet::new();
         for &(field, title, shown) in LABELS {
@@ -745,6 +750,7 @@ impl Known {
                 switches.insert(e.title.to_string());
             }
         }
+        switches.insert(FOLDER_LABEL.to_owned());
         Known { key, fields, switches }
     }
 }
@@ -1216,12 +1222,15 @@ mod tests {
         real.extend(crate::dock_page::entries().iter().map(|e| e.title));
         real.extend(crate::desktop_page::entries().iter().map(|e| e.title));
         for (title, _) in DRAWN_WITH_CX {
-            assert!(PAGES_SOURCE.iter().any(|src| src.contains(&format!("\"{title}\""))), "no page draws {title:?} any more");
+            let shown = if *title == FOLDER_KEY { FOLDER_LABEL } else { title };
+            assert!(PAGES_SOURCE.iter().any(|src| src.contains(&format!("\"{shown}\""))), "no page draws {shown:?} any more");
             assert!(!real.contains(title), "{title:?} is in LABELS or the entries: it needs no place in DRAWN_WITH_CX");
             real.insert(*title);
         }
         let keys = WORDS.iter().map(|w| w.0).chain(OLD_NAMES.iter().map(|o| o.0)).chain(PHRASES.iter().map(|p| p.0)).chain(POPULAR.iter().copied());
-        let mut missing: Vec<&str> = keys.filter(|k| !real.contains(k)).collect();
+        // LABELS contains catalogue keys, while rendered cards already carry
+        // the Luce Explorer product name even in the source language.
+        let mut missing: Vec<&str> = keys.filter(|k| !real.contains(*k) && !real.contains(crate::i18n::t(k))).collect();
         missing.sort();
         missing.dedup();
         assert!(missing.is_empty(), "no setting is called so any more: {missing:?}");

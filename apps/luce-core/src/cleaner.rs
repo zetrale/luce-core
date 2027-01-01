@@ -160,15 +160,22 @@ impl Scan {
             .filter(|(_, enabled)| *enabled)
             .fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes))
     }
+    fn restrict_to_rescan(&mut self, fresh: Vec<Candidate>) {
+        // A rescan can veto deletion, but must never expand a confirmed preview.
+        let valid: std::collections::HashMap<_, _> =
+            fresh.into_iter().map(|f| (f.path, f.category)).collect();
+        self.files
+            .retain(|f| f.category < 4 || valid.get(&f.path) == Some(&f.category));
+    }
     fn remove_selected(self, selected: Selection) -> (u64, usize, usize) {
-        let mut running = processes();
+        let mut running = selected[4..].contains(&true).then(processes).flatten();
         let mut checked = std::time::Instant::now();
         let (mut bytes, mut removed, mut skipped) = (0u64, 0, 0);
         for file in self.files {
             if !selected[file.category] {
                 continue;
             }
-            if checked.elapsed() >= Duration::from_millis(300) {
+            if file.category >= 4 && checked.elapsed() >= Duration::from_millis(300) {
                 running = processes();
                 checked = std::time::Instant::now();
             }
@@ -184,7 +191,7 @@ impl Scan {
 }
 
 pub fn scan_cache() -> Result<Scan, String> {
-    scan_files(ScanMode::Preview)
+    scan_files(ScanMode::Preview, [true; 7])
 }
 
 #[test]
@@ -219,7 +226,7 @@ impl ScanMode {
         }
     }
 }
-fn scan_files(mode: ScanMode) -> Result<Scan, String> {
+fn scan_files(mode: ScanMode, selected: Selection) -> Result<Scan, String> {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or("Не удалось найти профиль Windows")?;
@@ -249,6 +256,9 @@ fn scan_files(mode: ScanMode) -> Result<Scan, String> {
         }
     }
     for browser in [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data"] {
+        if !selected[4] {
+            break;
+        }
         let base = local.join(browser);
         if mode.blocked(4, &base) {
             scan.reasons[4] = Some("Закройте браузер и фоновые процессы");
@@ -276,10 +286,15 @@ fn scan_files(mode: ScanMode) -> Result<Scan, String> {
     }
     let nv =
         Path::new(r"C:\ProgramData\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts");
-    if !mode.blocked(5, nv) {
-        scan.collect(nv, 5, now);
-    } else {
-        scan.reasons[5] = Some("NVIDIA App или установка активна");
+    if selected[5] {
+        if !mode.blocked(5, nv) {
+            scan.collect(nv, 5, now);
+        } else {
+            scan.reasons[5] = Some("NVIDIA App или установка активна");
+        }
+    }
+    if !selected[6] {
+        return Ok(scan);
     }
     if mode.blocked(6, nv) {
         scan.reasons[6] = Some("AMD или установщик активны");
@@ -337,26 +352,9 @@ fn scan_files(mode: ScanMode) -> Result<Scan, String> {
 pub fn run_cache_cleanup(log_path: &Path, mut scan: Scan, selection: Selection) -> String {
     let mut notes = Vec::new();
     if selection[4..].contains(&true) {
-        match scan_files(ScanMode::BeforeDelete(processes())) {
+        match scan_files(ScanMode::BeforeDelete(processes()), selection) {
             Ok(fresh) => {
-                // Keep the original identity checks for files already shown in the preview.
-                let seen: std::collections::HashMap<_, _> = scan
-                    .files
-                    .iter()
-                    .filter(|f| f.category >= 4)
-                    .map(|f| (f.path.clone(), (f.created, f.modified, f.size)))
-                    .collect();
-                scan.files.retain(|f| f.category < 4);
-                for mut f in fresh.files {
-                    if selection[f.category] {
-                        if let Some(&(created, modified, size)) = seen.get(&f.path) {
-                            f.created = created;
-                            f.modified = modified;
-                            f.size = size;
-                        }
-                        scan.files.push(f);
-                    }
-                }
+                scan.restrict_to_rescan(fresh.files);
                 for i in 4..7 {
                     if selection[i] {
                         if let Some(reason) =
@@ -505,6 +503,29 @@ fn age_and_browser_guards() {
     assert!(!allowed(5, "update.part"));
     assert!(!allowed(6, "backup.adi"));
 }
+#[test]
+fn rescan_never_adds_unconfirmed_files() {
+    let root = std::env::temp_dir().join(format!("luce-preview-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let now = SystemTime::now() + Duration::from_secs(8 * 86400);
+    let mut preview = Scan::default();
+    fs::write(root.join("first.exe"), "old").unwrap();
+    preview.collect(&root, 5, now);
+    assert_eq!(preview.files.len(), 1);
+    fs::write(root.join("later.exe"), "new").unwrap();
+    fs::write(root.join("first.exe"), "changed").unwrap();
+    let mut fresh = Scan::default();
+    fresh.collect(&root, 5, now);
+    assert_eq!(fresh.files.len(), 2);
+    preview.restrict_to_rescan(fresh.files);
+    assert_eq!(preview.files.len(), 1);
+    assert_eq!(preview.files[0].size, 3);
+    assert_eq!(preview.files[0].path, root.join("first.exe"));
+    fs::remove_file(root.join("later.exe")).unwrap();
+    fs::remove_file(root.join("first.exe")).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
 #[test]
 fn changed_and_unselected_files_survive() {
     let root = std::env::temp_dir().join(format!("luce-snapshot-{}", std::process::id()));

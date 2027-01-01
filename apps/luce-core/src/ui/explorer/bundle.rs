@@ -1,5 +1,6 @@
 pub(super) mod migration;
 mod profile;
+use crate::exit_signal::ExitSignal;
 use flate2::read::GzDecoder;
 pub(super) use profile::offer_import;
 use ring::digest::{Context, SHA256};
@@ -8,7 +9,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::NamedTempFile;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -271,6 +271,27 @@ fn restore(dir: &Path, exe: &Path, state: Receipt) -> io::Result<()> {
 }
 
 fn rollback(exe: &Path, expected: Hash) -> io::Result<()> {
+    retry_file_access(|| rollback_once(exe, expected))
+}
+
+// A just-exited process can still have a mapped image on Windows. Start
+// each attempt from the lock and integrity checks, never from the rename.
+fn retry_file_access(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for delay in [50, 100, 200, 400] {
+        match action() {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224))
+                    || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    action()
+}
+
+fn rollback_once(exe: &Path, expected: Hash) -> io::Result<()> {
     let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if !exists(dir.parent().ok_or(io::ErrorKind::InvalidInput)?)? || !exists(dir)? || !exists(exe)?
     {
@@ -323,10 +344,24 @@ impl Recovery {
     }
 }
 
-static WAITING: AtomicBool = AtomicBool::new(false);
+// The tray owns the event only while retrying. The UI is a separate
+// process, and an event for another portable installation must not match.
+fn pending_name(exe: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<_> = exe
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let id = ring::digest::digest(&SHA256, &path);
+    format!(
+        r"Local\LuceExplorerPending-{}",
+        hex(id.as_ref().try_into().unwrap())
+    )
+}
 
-pub(super) fn update_pending() -> bool {
-    WAITING.load(Ordering::Relaxed)
+pub(super) fn update_pending(exe: &Path) -> bool {
+    ExitSignal::open(&pending_name(exe)).is_ok()
 }
 
 // Do not unpack a module just because Core starts. Once installed, the
@@ -336,16 +371,15 @@ pub(crate) fn update_installed_explorer(core: &Path) {
     let exe = core.join("Modules/Luce Explorer").join(super::EXE);
     let log = core.join("luce-core.log");
     std::thread::spawn(move || {
-        let mut waiting = false;
+        let mut waiting = None;
         while exe.is_file() {
-            if !waiting || can_replace(&exe).is_ok() {
+            if waiting.is_none() || can_replace(&exe).is_ok() {
                 match BUNDLE.ensure(&exe, false) {
                     Ok(Outcome::Deferred) => {
-                        if !waiting {
-                            WAITING.store(true, Ordering::Relaxed);
+                        if waiting.is_none() {
+                            waiting = ExitSignal::create(&pending_name(&exe)).ok();
                             append_log(&log, "Обновление Explorer отложено до освобождения файла.");
                         }
-                        waiting = true;
                     }
                     Ok(Outcome::Updated) => {
                         append_log(&log, "Luce Explorer обновлён. Предыдущая версия сохранена.");
@@ -361,7 +395,6 @@ pub(crate) fn update_installed_explorer(core: &Path) {
             }
             std::thread::sleep(std::time::Duration::from_secs(15));
         }
-        WAITING.store(false, Ordering::Relaxed);
     });
 }
 

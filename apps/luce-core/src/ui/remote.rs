@@ -313,7 +313,8 @@ impl LuceApp {
                     }
                 });
             });
-            for i in view.list.items.clone() {
+            let mut refresh_id = None;
+            for i in &view.list.items {
                 card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = egui::vec2(12., 8.);
@@ -330,13 +331,16 @@ impl LuceApp {
                         ui.colored_label(if i.online { p.green } else { p.amber }, status);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if device_button(ui, p, Action::One, !view.busy) {
-                                view.request(c, "refresh", &i.id);
+                                refresh_id = Some(i.id.clone());
                             }
                         });
                     });
-                    details(ui, p, &i);
+                    details(ui, p, i);
                 });
                 ui.add_space(8.);
+            }
+            if let Some(id) = refresh_id {
+                view.request(c, "refresh", &id);
             }
         });
     }

@@ -187,7 +187,7 @@ impl Launcher {
         section(ui, p, "ФАЙЛОВЫЙ МЕНЕДЖЕР", |ui| {
             if let Some(path) = &self.path {
                 #[cfg(feature = "portable")]
-                if bundle::update_pending() {
+                if bundle::update_pending(path) {
                     ui.colored_label(p.amber, "Обновление ожидает завершения Luce Explorer. Выйдите из него через меню в трее. Core повторит попытку в течение 15 секунд.");
                 } else if !path.is_file() {
                     ui.label("Встроенный проводник распакуется при первом открытии или включении замены.");
