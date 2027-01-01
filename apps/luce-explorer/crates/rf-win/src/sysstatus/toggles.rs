@@ -268,7 +268,7 @@ pub fn subscribe(callback: impl Fn(&SystemToggles) + Send + Sync + 'static) -> S
             }),
         );
         let mut shown: Option<SystemToggles> = None;
-        let mut read_and_tell = |shown: &mut Option<SystemToggles>| {
+        let read_and_tell = |shown: &mut Option<SystemToggles>| {
             let now = read_all();
             if shown.as_ref() != Some(&now) {
                 callback(&now);

@@ -9,8 +9,6 @@
 //! NOT COVERED YET: the other hot-plug devices Windows' own list has (a webcam, say) are not drives at all; only what
 //! `rf_win::volume::removable_drives` gives is here (an external hard disk or SSD is, since issue 2737).
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};

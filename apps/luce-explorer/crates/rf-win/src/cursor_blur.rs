@@ -1675,7 +1675,7 @@ mod tests {
         let thr = 1000.0;
         let mut t = Trail::default();
         // 10 ms steps, a 25 ms trail: the speed is over the last 20 ms
-        let mut at = |t: &mut Trail, x: i32| t.step((x, 0), 0.01, 0.0, 25);
+        let at = |t: &mut Trail, x: i32| t.step((x, 0), 0.01, 0.0, 25);
         at(&mut t, 0);
         at(&mut t, 20); // 2000 px/s
         assert!(t.hide_wanted(false, thr));

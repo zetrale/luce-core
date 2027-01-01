@@ -478,7 +478,7 @@ impl Shared {
     }
 
     pub(super) fn revoke_emoji(&self, session: u16) {
-        let _ = self.clip_until.fetch_update(Ordering::AcqRel, Ordering::Acquire, |route| {
+        let _ = self.clip_until.try_update(Ordering::AcqRel, Ordering::Acquire, |route| {
             (session != 0 && route >> 48 == u64::from(session)).then_some(0)
         });
     }

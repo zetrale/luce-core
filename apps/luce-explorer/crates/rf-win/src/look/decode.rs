@@ -1674,7 +1674,7 @@ mod tests {
 
         // floating point numbers (339: 3) are linear light, unless a profile gives them a curve: here gamma 2, half is 0.25 of the light
         let mut curved = profile.clone();
-        [464, 480, 496].map(|at| curved[at] = 2);
+        [464, 480, 496].into_iter().for_each(|at| curved[at] = 2);
         let (single, half) = (0.5f32.to_le_bytes().repeat(18), 0x3800u16.to_le_bytes().repeat(18));
         for (pixels, bits, profile, gray) in
             [(&single, 32, None, 188), (&single, 32, Some(&profile), 188), (&single, 32, Some(&curved), 137), (&half, 16, Some(&profile), 188)]

@@ -25,7 +25,6 @@ rf-glass = { path = "crates/rf-glass" }
 rf-linux = { path = "crates/rf-linux" }
 libc = "0.2"
 rf-player = { path = "crates/rf-player" }
-rf-nearby = { path = "crates/rf-nearby" }
 rustdecoder = { path = "crates/rustdecoder" }
 # FilmCraft (MIT OR Apache-2.0): saf Rust kapsayıcı ve kodek çözücüleri, sabit commit.
 filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }

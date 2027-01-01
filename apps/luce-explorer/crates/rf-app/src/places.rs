@@ -2289,7 +2289,7 @@ mod pins_follow_tests {
             ..Default::default()
         };
         let before = s.clone();
-        let mut delete = |s: &mut crate::settings::Settings, name: &str| {
+        let delete = |s: &mut crate::settings::Settings, name: &str| {
             let dropped = super::dropped_pins(s, &p(name)).expect("it is pinned");
             assert!(super::follow_in(s, &p(name), None));
             dropped

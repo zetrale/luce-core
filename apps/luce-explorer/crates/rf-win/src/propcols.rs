@@ -599,10 +599,9 @@ impl PropSource for SystemSource {
         // (asked on the caller's own thread: a placeholder's attributes are read without recalling it.
         // The caller only reads plain local folders: network shares are left out by the view, because
         // this call has no time limit of its own.)
-        let mut file_size = 0;
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
-                file_size = md.len();
+                let file_size = md.len();
                 let attributes = md.file_attributes();
                 if is_online_only(attributes) {
                     return Err(ReadFail::OnlineOnly);

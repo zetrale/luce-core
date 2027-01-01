@@ -317,7 +317,6 @@ pub struct StartView {
     pane_cursor: Option<usize>,
 }
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 // The pages, drawn (a child module: they draw this view's own state).

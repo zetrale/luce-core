@@ -1269,7 +1269,7 @@ mod tests {
     /// while the first one's stays put and only its content fades.
     #[test]
     fn a_glass_glides_from_one_panel_to_the_next() {
-        use super::{Glide, Resize, grow};
+        use super::{Glide, Resize};
         let mut old = a_growth();
         let from = old.frame(1_000);
         old.left = Some((from, 1_000));

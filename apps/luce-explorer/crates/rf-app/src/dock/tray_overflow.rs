@@ -17,8 +17,6 @@
 //!
 //! NOTHING IS KEPT while it is hidden: the cells are drawn from `tray_strip`'s state every time, so there is nothing to scrub.
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::*;

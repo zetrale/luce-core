@@ -185,7 +185,7 @@ impl Core {
     /// Says what kind of message Explorer did not take in time, and whether it was Explorer's own, a few times per run: the taskbar
     /// stood still meanwhile, and only that tells why (issue 2195).
     fn say_timed_out(&self, dw_data: usize, sender: isize) {
-        if self.timeout_lines_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        if self.timeout_lines_left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
             // (only whose it is, never which program: a user's log names no programs)
             let shells_own = self.owners.owner_pid(sender).and_then(|pid| self.owners.owner_exe(pid)).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
             log::warn!("tray host: Explorer did not take a message in time (kind {dw_data}, its own: {shells_own})");

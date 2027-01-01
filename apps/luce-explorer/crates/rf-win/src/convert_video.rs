@@ -17,7 +17,7 @@ use std::sync::{Once, OnceLock};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use rf_convert::audio::{Mp3Sink, PcmSink};
-use rf_convert::video::{self, GifWriter, VideoJob, VideoOptions, VideoTarget};
+use rf_convert::video::{self, GifWriter, VideoJob, VideoTarget};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
@@ -924,7 +924,6 @@ pub fn wav_header(rate: u32, channels: u32, data: u32) -> [u8; 44] {
 struct Frames {
     reader: IMFSourceReader,
     vidx: u32,
-    info: VideoInfo,
     duration: u64,
     width: u32,
     height: u32,
@@ -952,7 +951,7 @@ fn open_frames(source: &Path, size: impl Fn(u32, u32) -> (u32, u32)) -> Result<F
     // (measured on Windows 11 with a picture that has a clock in its top corner: the reader's RGB32 comes top-down and says no stride;
     // it is bottom-up only when it says a negative one)
     let bottom_up = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.is_ok_and(|s| (s as i32) < 0);
-    Ok(Frames { reader, vidx, info, duration, width, height, bottom_up })
+    Ok(Frames { reader, vidx, duration, width, height, bottom_up })
 }
 
 impl Frames {
@@ -1134,6 +1133,7 @@ pub fn encoders_cached() -> rf_convert::Encoders {
 
 #[cfg(test)]
 mod tests {
+    use rf_convert::video::VideoOptions;
     use super::*;
 
     #[test]

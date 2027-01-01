@@ -1780,8 +1780,8 @@ mod tests {
             // (Windows' engine reports long names, and TEMP can be a short one)
             let d = crate::wide::long_names(&[scratch(&format!("merge-{kind:?}-{own}"))]).remove(0);
             let (from, to) = (d.join("from").join("Photos"), d.join("to").join("Photos"));
-            ["new.txt", r"both\new.txt", r"fresh\a.txt", r"fresh\in\b.txt"].map(|f| write(from.join(f)));
-            ["old.txt", r"both\old.txt"].map(|f| write(to.join(f)));
+            ["new.txt", r"both\new.txt", r"fresh\a.txt", r"fresh\in\b.txt"].into_iter().for_each(|f| write(from.join(f)));
+            ["old.txt", r"both\old.txt"].into_iter().for_each(|f| write(to.join(f)));
             write(d.join("elsewhere").join("c.txt"));
             let mut brought = vec![r"both\new.txt", "fresh", "new.txt"];
             if own {

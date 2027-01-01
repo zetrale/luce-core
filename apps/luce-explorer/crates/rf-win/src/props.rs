@@ -51,7 +51,7 @@ fn display(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let pv = store.GetValue(key).ok()?;
         // The Shell formatter rounds fractional focal lengths to whole millimetres.
-        if matches!(*key, PKEY_Photo_FocalLength | PKEY_Photo_FNumber | PKEY_Photo_ExposureTime | PKEY_Photo_ISOSpeed) {
+        if [PKEY_Photo_FocalLength, PKEY_Photo_FNumber, PKEY_Photo_ExposureTime, PKEY_Photo_ISOSpeed].contains(key) {
             use windows::Win32::System::Com::StructuredStorage::PropVariantToDouble;
 
             if let Ok(value) = PropVariantToDouble(&pv) {
@@ -190,8 +190,8 @@ fn inspire_lens(model: &str, lens: &str, focal: &str) -> Option<String> {
 
 // Some cameras write a placeholder instead of leaving a tag out.
 fn usable_photo_value(key: &PROPERTYKEY, value: &str) -> bool {
-    if !matches!(*key, PKEY_Photo_CameraModel | PKEY_Photo_CameraManufacturer | PKEY_Photo_LensModel
-        | PKEY_Photo_FocalLength | PKEY_Photo_FNumber | PKEY_Photo_ISOSpeed | PKEY_Photo_ExposureTime | PKEY_Photo_DateTaken) {
+    if ![PKEY_Photo_CameraModel, PKEY_Photo_CameraManufacturer, PKEY_Photo_LensModel,
+        PKEY_Photo_FocalLength, PKEY_Photo_FNumber, PKEY_Photo_ISOSpeed, PKEY_Photo_ExposureTime, PKEY_Photo_DateTaken].contains(key) {
         return true;
     }
     let value = value.trim();

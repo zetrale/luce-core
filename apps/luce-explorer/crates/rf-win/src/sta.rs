@@ -529,7 +529,7 @@ mod tests {
         // (what a start asks of the shell thread is answered in place)
         assert_eq!(super::call_launch(Duration::from_secs(1), || super::call(Duration::from_millis(10), || 8)), Some(Some(8)));
         let (_free, stuck) = std::sync::mpsc::channel::<()>();
-        assert_eq!(super::call_launch(Duration::from_millis(50), move || drop(stuck.recv_timeout(Duration::from_secs(8)))), None);
+        assert_eq!(super::call_launch(Duration::from_millis(50), move || { let _ = stuck.recv_timeout(Duration::from_secs(8)); }), None);
         std::thread::sleep(super::LAUNCH_STUCK_AFTER);
         assert_eq!(super::call_launch(Duration::from_secs(1), || 9), Some(9), "the next click has a thread of its own");
     }
@@ -576,7 +576,7 @@ mod tests {
         // a question that hangs costs one opening its limit; the next is told at once
         let limit = Duration::from_millis(200);
         let (free, stuck) = std::sync::mpsc::channel::<()>();
-        assert_eq!(super::call_desktops(limit, move || drop(stuck.recv_timeout(Duration::from_secs(30)))), None);
+        assert_eq!(super::call_desktops(limit, move || { let _ = stuck.recv_timeout(Duration::from_secs(30)); }), None);
         std::thread::sleep(Duration::from_millis(50));
         let asked = std::time::Instant::now();
         assert_eq!(super::call_desktops(limit, || 7), None);
@@ -728,7 +728,7 @@ mod tests {
         let (said_tx, said) = std::sync::mpsc::channel::<bool>();
         let (free, held) = std::sync::mpsc::channel::<()>();
         super::run_queued(t, move |hwnd| {
-            super::run_queued(t, move |_| drop(inner_tx.send(())));
+            super::run_queued(t, move |_| { let _ = inner_tx.send(()); });
             // (what the window does with the message of the job that came in; this test's thread is in none of the lists `drain` asks)
             super::run_queue(t, hwnd);
             let ran = inner.try_recv().is_ok();

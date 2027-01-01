@@ -1,14 +1,13 @@
 //! Shared links and new-setting markers for the compact settings view.
 use std::cell::RefCell;
 
-use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px};
-use rf_ui::tokens::{icon, space, typography};
-use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
+use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, Window, div};
+use rf_ui::tokens::icon;
+use rf_ui::{Icon, IconName as L};
 
 
 use crate::settings_nav::{Place, Sub};
 use crate::settings_view::{mark_found, open_place, path_text};
-use crate::t;
 use crate::theme::{self, Palette};
 
 /// The settings to new versions' settings: what the last update added or renamed, shown with a dot (design 4.10). Empty until a

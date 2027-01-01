@@ -230,7 +230,7 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
             }
         };
         let mut held = 0u32;
-        let mut read_and_tell = |shown: &mut Option<BluetoothSnapshot>, good: &mut Option<BluetoothSnapshot>, held: &mut u32| {
+        let read_and_tell = |shown: &mut Option<BluetoothSnapshot>, good: &mut Option<BluetoothSnapshot>, held: &mut u32| {
             let (now, transient) = read_with_doubt();
             let transient = doubtful(good.as_ref(), &now, transient);
             let (s, settled) = steady_settled(good.as_ref(), now, transient, held);

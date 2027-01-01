@@ -3625,7 +3625,7 @@ mod tests {
         std::fs::create_dir_all(&dst).unwrap();
         std::fs::write(src.join("a.txt"), b"new").unwrap();
         std::fs::write(dst.join("a.txt"), b"old").unwrap();
-        let mut t = answering(Resolve::Replace);
+        let t = answering(Resolve::Replace);
         t.cancel.store(true, Ordering::Relaxed);
         let t = Arc::new(t);
         let ok = transfer(Transfer::Copy, &[src.join("a.txt")], &dst, t.clone()).unwrap();
