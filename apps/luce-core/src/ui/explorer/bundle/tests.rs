@@ -250,3 +250,98 @@ fn unpack_and_reopen_preserves_profile_and_refuses_unknown_exe() {
     assert!(install(&path).is_err());
     assert_eq!(fs::read(path).unwrap(), b"other");
 }
+
+#[test]
+fn restart_is_scoped_to_the_module_and_requires_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Luce Explorer.exe");
+    fs::write(&exe, b"placeholder").unwrap();
+    let profile = dir.path().join("Luce Profile/Core Restart");
+    fs::create_dir_all(&profile).unwrap();
+    assert!(!saved_session(&exe));
+    fs::write(profile.join("123.tmp"), b"").unwrap();
+    fs::write(profile.join("other.json"), b"").unwrap();
+    assert!(!saved_session(&exe));
+    fs::write(profile.join("123.json"), b"{}").unwrap();
+    assert!(saved_session(&exe));
+    let event = request_restart(&exe).unwrap();
+    assert!(event.wait(0).unwrap());
+    assert!(!update_pending(&exe));
+    assert!(reopen(&exe, [0; 32]).is_err());
+}
+
+#[test]
+#[ignore = "Runs a verified handoff-capable Explorer in a temporary profile"]
+fn real_window_handoff() {
+    use std::time::{Duration, Instant};
+    let instance = std::env::var("RUSTYFILES_INSTANCE").unwrap();
+    assert!(instance.starts_with("luce-test-"));
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Modules/Luce Explorer");
+    let profile = dir.join("Luce Profile");
+    let snapshots = profile.join("Core Restart");
+    fs::create_dir_all(&snapshots).unwrap();
+    let exe = dir.join("Luce Explorer.exe");
+    fs::copy(std::env::var_os("LUCE_TEST_EXPLORER").unwrap(), &exe).unwrap();
+    let hash = digest(&exe).unwrap();
+    assert_eq!(hex(hash), std::env::var("LUCE_TEST_SHA256").unwrap());
+    let prefs = profile.join("settings.toml");
+    fs::write(&prefs,"run_in_background = true\nhide_tray_icon = true\ncatch_explorer_windows = false\nshow_hidden = true\n").unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    for windowed in [false, true] {
+        if windowed {
+            let data = serde_json::json!({"windows":[
+                {"session":{"tabs":[a,b],"active":1}},
+                {"session":{"tabs":[b],"active":0}}
+            ]});
+            fs::write(snapshots.join("10.json"), data.to_string()).unwrap();
+        }
+        for _ in 0..2 {
+            let mut child = reopen(&exe, hash).unwrap();
+            let now = Instant::now();
+            while (saved_session(&exe) || now.elapsed() < Duration::from_secs(5))
+                && now.elapsed() < Duration::from_secs(20)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let restored = !saved_session(&exe);
+            let signal = request_restart(&exe).unwrap();
+            let now = Instant::now();
+            while child.try_wait().unwrap().is_none() && now.elapsed() < Duration::from_secs(25) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(signal);
+            if child.try_wait().unwrap().is_none() {
+                let _ = std::process::Command::new(&exe)
+                    .arg("--quit-for-update")
+                    .status();
+                panic!("Test process did not honor the update request");
+            }
+            assert!(child.wait().unwrap().success());
+            assert!(restored);
+            let snapshot = snapshots.join(format!("{}.json", child.id()));
+            let data: serde_json::Value =
+                serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+            let windows = data["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), if windowed { 2 } else { 0 });
+            if windowed {
+                assert!(
+                    windows
+                        .iter()
+                        .any(|w| w["session"]["tabs"] == serde_json::json!([a, b])
+                            && w["session"]["active"] == 1),
+                    "{data}"
+                );
+                assert!(windows
+                    .iter()
+                    .any(|w| w["session"]["tabs"] == serde_json::json!([b])));
+            }
+            assert!(fs::read_to_string(&prefs)
+                .unwrap()
+                .contains("show_hidden = true"));
+        }
+    }
+}

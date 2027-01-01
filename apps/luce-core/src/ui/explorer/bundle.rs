@@ -364,6 +364,46 @@ pub(super) fn update_pending(exe: &Path) -> bool {
     ExitSignal::open(&pending_name(exe)).is_ok()
 }
 
+// Only a verified --after-update restart requests a live handoff. An ordinary
+// Core launch (including sign-in) must never close the user's windows.
+fn request_restart(exe: &Path) -> io::Result<ExitSignal> {
+    let path = exe.canonicalize()?.to_string_lossy().to_lowercase();
+    let id = ring::digest::digest(&SHA256, path.as_bytes());
+    let event = ExitSignal::create(&format!(
+        r"Local\LuceExplorerSave-{}",
+        hex(id.as_ref().try_into().unwrap())
+    ))?;
+    event.notify()?;
+    Ok(event)
+}
+
+fn saved_session(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    fs::read_dir(dir.join("Luce Profile/Core Restart")).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str()?.parse::<u32>().ok())
+                    .is_some()
+                && entry.file_type().is_ok_and(|t| t.is_file())
+        })
+    })
+}
+
+fn reopen(exe: &Path, hash: Hash) -> io::Result<std::process::Child> {
+    // Start only a verified binary. --background avoids inventing a window
+    // for a tray-only session. The module restores its own window snapshots.
+    verify(exe, hash)?;
+    std::process::Command::new(exe)
+        .current_dir(exe.parent().ok_or(io::ErrorKind::InvalidInput)?)
+        .arg("--background")
+        .spawn()
+}
+
 // Do not unpack a module just because Core starts. Once installed, the
 // module can also be opened directly by Windows, without visiting the UI.
 pub(crate) fn update_installed_explorer(core: &Path) {
@@ -372,17 +412,47 @@ pub(crate) fn update_installed_explorer(core: &Path) {
     let log = core.join("luce-core.log");
     std::thread::spawn(move || {
         let mut waiting = None;
+        let mut request = None;
+        let after_update = std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--after-update");
         while exe.is_file() {
             if waiting.is_none() || can_replace(&exe).is_ok() {
                 match BUNDLE.ensure(&exe, false) {
                     Ok(Outcome::Deferred) => {
                         if waiting.is_none() {
                             waiting = ExitSignal::create(&pending_name(&exe)).ok();
-                            append_log(&log, "Обновление Explorer отложено до освобождения файла.");
+                            if after_update {
+                                match request_restart(&exe) {
+                                    Ok(event) => request = Some(event),
+                                    Err(e) => append_log(
+                                        &log,
+                                        &format!("Не удалось запросить перезапуск Explorer: {e}"),
+                                    ),
+                                }
+                            }
+                            append_log(&log, "Ожидание завершения операций и выхода Explorer.");
                         }
                     }
-                    Ok(Outcome::Updated) => {
-                        append_log(&log, "Luce Explorer обновлён. Предыдущая версия сохранена.");
+                    Ok(outcome @ (Outcome::Updated | Outcome::Current)) => {
+                        drop(request);
+                        if outcome == Outcome::Updated {
+                            append_log(
+                                &log,
+                                "Luce Explorer обновлён. Предыдущая версия сохранена.",
+                            );
+                        }
+                        if saved_session(&exe) && can_replace(&exe).is_ok() {
+                            match reopen(&exe, HASH) {
+                                Ok(_) => {
+                                    append_log(&log, "Explorer запущен для восстановления сеанса.")
+                                }
+                                Err(e) => append_log(
+                                    &log,
+                                    &format!("Откройте Explorer для восстановления вкладок: {e}"),
+                                ),
+                            }
+                        }
                         break;
                     }
                     Ok(_) => break,
@@ -393,7 +463,11 @@ pub(crate) fn update_installed_explorer(core: &Path) {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_secs(if request.is_some() {
+                1
+            } else {
+                15
+            }));
         }
     });
 }

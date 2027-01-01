@@ -2,7 +2,7 @@ use super::*;
 use egui::{vec2, Color32, RichText};
 
 #[cfg(any(feature = "portable", test))]
-pub(super) const RESTART_NOTE: &str = "Сохраните изменения в настройках. Core перезапустится сам, а Explorer обновится после выхода из него.";
+pub(super) const RESTART_NOTE: &str = "Сохраните изменения в настройках. Core перезапустится. Открытый Explorer дождётся завершения файловых операций и восстановит вкладки.";
 
 pub(super) enum Action {
     Install,

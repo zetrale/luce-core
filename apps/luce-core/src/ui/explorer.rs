@@ -188,7 +188,7 @@ impl Launcher {
             if let Some(path) = &self.path {
                 #[cfg(feature = "portable")]
                 if bundle::update_pending(path) {
-                    ui.colored_label(p.amber, "Обновление ожидает завершения Luce Explorer. Выйдите из него через меню в трее. Core повторит попытку в течение 15 секунд.");
+                    ui.colored_label(p.amber, "Ожидаем завершения операций Explorer. Если у вас версия 1.4.2 или старше, сохраните вкладки и выйдите через трей.");
                 } else if !path.is_file() {
                     ui.label("Встроенный проводник распакуется при первом открытии или включении замены.");
                 }

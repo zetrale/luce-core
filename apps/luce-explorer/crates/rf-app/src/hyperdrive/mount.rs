@@ -455,6 +455,10 @@ pub(crate) fn defer(end: End, cx: &mut App) -> bool {
     true
 }
 
+pub(crate) fn active_for_update() -> bool {
+    MANAGER.lock().drives.active()
+}
+
 fn changed(generation: u64, cx: &mut App) {
     crate::workspace::refresh_places_everywhere(cx);
     cx.refresh_windows();

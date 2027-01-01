@@ -2330,6 +2330,8 @@ pub fn main() {
             // the start at sign-in: everything but the window
             None if background_start => {
                 start_mark("started in the background");
+                #[cfg(windows)]
+                cx.spawn(async move |cx| { cx.update(restart_windows::core_update::reopen); }).detach();
                 fast_start::remember(cx);
             }
             None => {
@@ -2350,7 +2352,11 @@ pub fn main() {
                     let _ = cx.update(|cx| {
                         // after a restart rustyfiles made itself: the windows that were open (issue 5132), and the folder this start
                         // was asked for, if any, in one more
-                        if restart_windows::reopen(cx) == 0 || first.is_some() {
+                        #[cfg(windows)]
+                        let restored = restart_windows::core_update::reopen(cx);
+                        #[cfg(not(windows))]
+                        let restored = 0;
+                        if restored + restart_windows::reopen(cx) == 0 || first.is_some() {
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");
@@ -2465,6 +2471,10 @@ pub fn main() {
             background::init(cx);
             #[cfg(windows)]
             hyperdrive::mount::guard_sign_out(cx);
+        }
+        #[cfg(windows)]
+        if !snip_only && !quick_search && !no_window && !switcher_preview {
+            restart_windows::core_update::watch(cx);
         }
         last_window::start_gpu_log();
         quick_search::init(cx);

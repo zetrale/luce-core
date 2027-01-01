@@ -269,6 +269,14 @@ impl Gate {
         self.lock().leaving = true;
     }
 
+    // Unlike try_leave, a busy update must retry the snapshot, never queue a normal quit.
+    pub fn try_leave_for_update(&self) -> bool {
+        let mut s = self.lock();
+        if s.leaving || s.inflight != 0 { return false; }
+        s.leaving = true;
+        true
+    }
+
     pub fn is_leaving(&self) -> bool {
         self.lock().leaving
     }

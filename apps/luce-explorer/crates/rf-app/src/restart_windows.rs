@@ -156,3 +156,5 @@ mod tests {
         assert!(!path.exists());
     }
 }
+#[cfg(windows)]
+pub(crate) mod core_update;
