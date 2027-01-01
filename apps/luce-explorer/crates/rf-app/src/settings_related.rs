@@ -21,39 +21,19 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         // (the preview's folder size is a Folder sizes setting since the three met there, design 1.4.7)
         Sub::FilesPreview => &[(Sub::LookWindow, "DirectLook: Boşlukla önizleme"), (Sub::FilesSizes, "Klasör boyutu yalnızca istenince")],
         Sub::FilesBehaviour => &[(Sub::FilesSizes, "Üzerine gelince klasör boyutlarını hesapla")],
-        Sub::FileSearch => &[(Sub::HyperSearch, "Web araması"), (Sub::FilesSizes, "Klasör boyutlarını Everything'den al")],
+        Sub::FileSearch => &[(Sub::FilesSizes, "Klasör boyutlarını Everything'den al")],
         Sub::FilesSizes => &[(Sub::FileSearch, "rustyfiles'ın ad dizini (hızlı)")],
-        Sub::AppearanceWindow => &[(Sub::AppearanceGlass, "Düz Dock (camsız)")],
-        // (design 1.13: the other two of the five "compact" places, and the Dock's tray, whose homes are their own pages)
-        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Kompakt menüler"), (Sub::DockRight, "Tepsi simgeleri sık dursun")],
-        // (design 1.2.2: the two other places glass is, whose homes are elsewhere)
-        Sub::AppearanceGlass => &[(Sub::DockAltTab, "Değiştiricinin arkasında cam"), (Sub::WindowsDialogs, "Aç / Kaydet penceresinde de HyperGlass")],
-        Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],
+        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Kompakt menüler")],
         Sub::WindowsExplorer => &[(Sub::WindowsStartup, START_WITH_SYSTEM)],
         Sub::Tabs => &[(Sub::TwinPane, "Yeni sekmeleri çift bölmeyle aç")],
         Sub::TwinPane => &[(Sub::Tabs, "Yeni sekme şunu açar")],
         // (design 1.13: what a click does is a mouse question too, but its home is Clicking and selecting)
         Sub::Scrolling => &[(Sub::FilesBehaviour, "Öğeleri tek tıklamayla aç"), (Sub::FilesBehaviour, "Üzerine gelince seç")],
-        // (design 1.9.2: the keys whose home is another page, shown with the ones that work everywhere; links, not second switches,
-        // so one setting stays one row; the Windows key and Alt+Tab joined when the Dock's parts got their switches, M28)
-        // (design 1.12: the update rows went to System › Updates, M21; people looked for them on About)
-        Sub::About => &[(Sub::Updates, "Güncelleme kanalı")],
-        // (design 1.13: the Dock has a performance mode of its own, on the Glass page)
-        Sub::Performance => &[(Sub::AppearanceGlass, "Dock performans kipi")],
-        // (HyperTask's key is on its add-on's page, M23: the link shows only while HyperTask is installed, `related_rows`)
-        Sub::ShortcutsGlobal => &[
-            (Sub::HyperSearch, "HyperSearch kısayolu"),
-            (Sub::DockLeft, "Windows tuşu rustyfiles Başlat'ını açsın"),
-            (Sub::DockAltTab, "Alt+Tab rustyfiles'ın pencere değiştiricisini açsın"),
-            (Sub::AddonHyperTask, "Ctrl+Shift+Esc HyperTask'i açsın"),
-            (Sub::LookContent, "Metinde satır numaraları"),
-            (Sub::LookContent, "Metinde sözcük kaydırma"),
-        ],
         _ => &[],
     }
 }
 
-// Some links point to Dock and desktop entries only available on Windows (#5071).
+// The startup link uses the Windows label in this build.
 #[cfg(all(test, windows))]
 mod tests {
     use super::related;
@@ -160,8 +140,8 @@ mod tests {
         for info in &SUBS {
             for &(to, title) in related(info.sub) {
                 assert_ne!(to, info.sub, "{:?} links to itself", info.sub);
-                // (guard 10 of the design: a link goes to a page of the list; one this system leaves out, an add-on that is not
-                // installed or the Dock on Linux, is not drawn: `settings_view::related_rows`)
+                assert!(crate::settings_nav::on_this_system(info.sub), "hidden source: {:?}", info.sub);
+                assert!(crate::settings_nav::on_this_system(to), "hidden destination: {to:?}");
                 assert!(crate::settings_nav::info(to).ready, "{title} (linked from {:?}) is on a page that is not ready", info.sub);
                 assert_eq!(sub_of_title(title), Some(to), "{title} (linked from {:?}) is not on {to:?}", info.sub);
                 // (and its English is there: the link is drawn with the setting's own title)
@@ -263,9 +243,6 @@ mod tests {
             }
         }
         assert!(!here.contains(&"quick_search_keys"), "HyperSearch's key has its home on HyperSearch's page");
-        for &(to, title) in related(Sub::ShortcutsGlobal) {
-            assert_ne!(sub_of_title(title), Some(Sub::ShortcutsGlobal), "{title} is drawn on Shortcuts everywhere: a copy");
-            assert_ne!(to, Sub::ShortcutsGlobal);
-        }
+        assert!(related(Sub::ShortcutsGlobal).is_empty());
     }
 }

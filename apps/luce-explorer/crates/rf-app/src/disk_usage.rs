@@ -511,7 +511,7 @@ fn category_of(t: &DiskTree, id: u32) -> icons::Category {
 }
 
 fn count(n: u64) -> String {
-    crate::bench_view::count(n)
+    crate::preview::group(n)
 }
 
 impl Render for DiskUsageView {

@@ -3434,6 +3434,13 @@ mod clear_tip_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn counts_get_separators() {
+        let c = super::group(2_330_750);
+        assert!(["2.330.750", "2,330,750", "2\u{a0}330\u{a0}750"].contains(&c.as_str()), "{c}");
+        assert_eq!(super::group(999), "999");
+    }
+
+    #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
         for name in ["Makefile", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {

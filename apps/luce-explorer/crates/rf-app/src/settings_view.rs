@@ -10234,11 +10234,11 @@ fn name_index_status() -> String {
                 // how far the running build has got (issue 736: a drive that is building says so)
                 rf_win::indexer::State::Building => {
                     let n = entries.get(&root).copied().unwrap_or(0);
-                    format!("{r} {} ({} {})", t!("hazırlanıyor…"), crate::bench_view::count(n as u64), t!("öğe"))
+                    format!("{r} {} ({} {})", t!("hazırlanıyor…"), crate::preview::group(n as u64), t!("öğe"))
                 }
                 rf_win::indexer::State::Failed => format!("{r} {}", t!("dizinlenemedi")),
                 rf_win::indexer::State::Ready => {
-                    t!("{root} {n} öğe, {mb} MB").replace("{root}", &r).replace("{n}", &crate::bench_view::count(live as u64)).replace("{mb}", &(mem >> 20).to_string())
+                    t!("{root} {n} öğe, {mb} MB").replace("{root}", &r).replace("{n}", &crate::preview::group(live as u64)).replace("{mb}", &(mem >> 20).to_string())
                 }
             }
         })

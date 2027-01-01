@@ -42,7 +42,6 @@ mod background;
 mod background_picture;
 mod cut_marks;
 pub mod bench;
-mod bench_view;
 #[cfg(windows)]
 mod fast_start;
 mod brand;
